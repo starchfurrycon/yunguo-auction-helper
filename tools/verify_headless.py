@@ -16,33 +16,31 @@ def browser():
             return b
     raise SystemExit("找不到 Chrome/Edge")
 
-def render(url, wait_ms=20000, profile=None):
-    """渲染页面并返回 DOM 文本；profile 可指向已登录的用户目录"""
+def render(url, wait_ms=15000, profile=None):
+    """渲染页面并返回 DOM；profile 指向已登录的浏览器配置档"""
     exe = browser()
     tmp = tempfile.mkdtemp(prefix="ygv_")
     out = os.path.join(tmp, "dom.html")
     prof = profile or os.path.join(tmp, "prof")
     ua = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
           "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
-    cmd = ("& '{exe}' --headless=new --disable-gpu --no-sandbox --user-data-dir={prof} "
-           "--user-agent='{ua}' "
-           "--virtual-time-budget={wait} --dump-dom '{url}' 2>$null | "
-           "Out-File -Encoding utf8 '{out}'").format(
-        exe=exe, prof=prof, ua=ua, wait=wait_ms, url=url, out=out)
     try:
-        subprocess.run(["powershell", "-NoProfile", "-Command", cmd], timeout=180,
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        with open(out, "wb") as f:
+            subprocess.run([exe, "--headless=new", "--disable-gpu", "--no-sandbox",
+                            "--user-data-dir=" + prof, "--user-agent=" + ua,
+                            "--virtual-time-budget=" + str(wait_ms),
+                            "--dump-dom", url],
+                           stdout=f, stderr=subprocess.DEVNULL, timeout=120)
         with open(out, "rb") as f:
             raw = f.read()
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     for enc in ("utf-8", "gbk"):
         try:
-            doc = raw.decode(enc)
-            break
+            return raw.decode(enc)
         except Exception:
-            doc = raw.decode("utf-8", "ignore")
-    return doc
+            continue
+    return raw.decode("utf-8", "ignore")
 
 def to_text(doc):
     doc = re.sub(r"(?is)<(script|style|noscript)[^>]*>.*?</\1>", " ", doc)
