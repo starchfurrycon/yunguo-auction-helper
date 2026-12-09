@@ -1,19 +1,20 @@
 # -*- coding: utf-8 -*-
-"""云果拍卖助手 v2 — 星布谷地「梗力收购」圣经句组
-输入物品与话题 -> 匹配一条圣经 -> 拆成句组 -> 逐句进剪贴板，粘贴后自动换下一句。
-不截图、不识别、不联网、不写盘。
+"""云果拍卖助手 — 星布谷地「梗力收购」圣经句组
+物品 + 话题 -> 一条圣经 -> 拆句 -> 逐句进剪贴板，粘贴后自动换下一句。
+不截图、不识别、不联网、不写盘（除 --selftest 自检）。
 """
-import re, sys, json, time, threading, ctypes, argparse
+import re, sys, json, time, queue, threading, ctypes, argparse
 from ctypes import wintypes
 
-APP, VER = "云果拍卖助手", "2.0.0"
+APP, VER = "云果拍卖助手", "2.1.0"
 DATA = __DATA__
 ENTRIES = DATA["entries"]
 KUANG = DATA["kuang"]
 BAN = DATA["ban"]
 
 user32 = ctypes.WinDLL("user32", use_last_error=True)
-try: ctypes.windll.shcore.SetProcessDpiAwareness(2)
+try:
+    ctypes.windll.shcore.SetProcessDpiAwareness(2)
 except Exception:
     try: user32.SetProcessDPIAware()
     except Exception: pass
@@ -24,12 +25,32 @@ k32.GlobalAlloc.restype = ctypes.c_void_p
 k32.GlobalLock.restype = ctypes.c_void_p
 k32.GlobalLock.argtypes = [ctypes.c_void_p]
 k32.GlobalUnlock.argtypes = [ctypes.c_void_p]
+user32.OpenClipboard.argtypes = [wintypes.HWND]
+user32.GetClipboardData.restype = ctypes.c_void_p
+user32.GetClipboardData.argtypes = [wintypes.UINT]
+user32.SetClipboardData.restype = ctypes.c_void_p
+user32.SetClipboardData.argtypes = [wintypes.UINT, ctypes.c_void_p]
 
-def set_clip(text):
-    for _ in range(5):
+def get_clip():
+    if not user32.OpenClipboard(None):
+        return ""
+    try:
+        h = user32.GetClipboardData(13)
+        if not h:
+            return ""
+        p = k32.GlobalLock(ctypes.c_void_p(h))
+        try:
+            return ctypes.wstring_at(p)
+        finally:
+            k32.GlobalUnlock(ctypes.c_void_p(h))
+    finally:
+        user32.CloseClipboard()
+
+def _set_clip_once(text):
+    for _ in range(8):
         if user32.OpenClipboard(None):
             break
-        time.sleep(0.05)
+        time.sleep(0.03)
     else:
         return False
     try:
@@ -44,7 +65,16 @@ def set_clip(text):
         user32.CloseClipboard()
     return True
 
-# ---------------- 预处理 ----------------
+def set_clip(text):
+    """写入剪贴板并回读校验，失败重试（Tk 初始化阶段偶发抢占）"""
+    for _ in range(3):
+        _set_clip_once(text)
+        time.sleep(0.02)
+        if get_clip() == text:
+            return True
+    return False
+
+# ---------------- 语料处理 ----------------
 MEASURE = "个只把条张本块根袋瓶碗盏颗枚件双匹口朵粒片串盒箱包台部辆架支面罐"
 def clean_item(s):
     s = (s or "").strip()
@@ -53,13 +83,13 @@ def clean_item(s):
     return s.strip()
 
 UNIT_MAP = [("辣椒","袋"),("椒","袋"),("种子","粒"),("麦","把"),("花","朵"),("鱼","条"),
-            ("汤","碗"),("酒","瓶"),("书","本"),("纸","张"),("票","张"),("椅子","把"),
+            ("汤","碗"),("酒","瓶"),("书","本"),("纸","张"),("票","张"),("椅","把"),
             ("凳","把"),("菇","朵"),("菌","朵"),("石","块"),("矿","块"),("木","根"),
             ("刀","把"),("伞","把"),("钟","个"),("表","块"),("咖啡","杯"),("玩偶","个"),
             ("立牌","个"),("徽章","枚"),("药","份"),("布","匹"),("衣","件"),("鞋","双"),
             ("锅","口"),("灯","盏"),("星","颗"),("糖","颗"),("果","颗"),("肉","块"),
             ("饼","张"),("面","把"),("米","袋"),("茶","罐"),("笔","支"),("扇","把"),
-            ("干货","袋"),("家具","件"),("椅子","把")]
+            ("干货","袋"),("家具","件")]
 def unit_of(item):
     for k, u in UNIT_MAP:
         if k in item: return u
@@ -75,7 +105,7 @@ def sanitize(s):
 SPLIT = re.compile(r"(?<=[。！？；!?;])")
 def to_lines(text):
     out = []
-    for chunk in text.split("\n"):
+    for chunk in (text or "").split("\n"):
         for s in SPLIT.split(chunk):
             s = sanitize(s.strip())
             if len(s) >= 5:
@@ -100,11 +130,12 @@ def build(item_raw, topic_raw, rotate=0):
                         for e in ENTRIES), key=lambda t: -t[0])
     best = cands[0][0] if cands else 0
     floor = max(4, best - 6)
-    top = [e for sc, e in cands[:6] if sc >= floor] or [cands[0][1]]
-    if rotate:
-        top = top[rotate % len(top):] + top[:rotate % len(top)]
+    tops = [e for sc, e in cands[:6] if sc >= floor] or [cands[0][1]]
+    if rotate and len(tops) > 1:
+        k = rotate % len(tops)
+        tops = tops[k:] + tops[:k]
     lines, used = [], []
-    for e in top:
+    for e in tops:
         swap = e.get("swap") or {}
         for s in to_lines(e.get("text", "")):
             for k, v in swap.items():
@@ -117,152 +148,237 @@ def build(item_raw, topic_raw, rotate=0):
             break
     return lines[:10], used
 
-# ---------------- 键盘钩子 ----------------
-WH_KEYBOARD_LL, WM_KEYDOWN, VK_CONTROL, VK_V, VK_INSERT = 13, 0x0100, 0x11, 0x56, 0x2D
-class KBD(ctypes.Structure):
-    _fields_ = [("vkCode", wintypes.DWORD), ("scanCode", wintypes.DWORD),
-                ("flags", wintypes.DWORD), ("time", wintypes.DWORD),
-                ("dwExtraInfo", ctypes.c_void_p)]
-HOOKPROC = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_int, wintypes.WPARAM, ctypes.POINTER(KBD))
+# ---------------- 按键轮询（不挂钩子，不拦输入） ----------------
+VK_CONTROL, VK_V, VK_INSERT, VK_MENU = 0x11, 0x56, 0x2D, 0x12
 
 # ---------------- 界面 ----------------
 import ttkbootstrap as tb
 from ttkbootstrap.constants import *
+import tkinter as tk
+
+THEME = "cosmo"
+ICON_B64 = "__ICON__"
 
 class App:
     def __init__(self):
-        self.style = tb.Style(theme="cosmo")
-        self.root = self.style.master
-        self.root.title(APP)
-        self.root.geometry("470x390")
-        self.root.resizable(False, False)
-        self.root.attributes("-topmost", True)
-        self.lines, self.idx = [], 0
+        self.app = tb.Window(themename=THEME)
+        self.app.title(APP)
+        self.app.geometry("520x448")
+        self.app.resizable(False, False)
+        try:
+            self._icon = tk.PhotoImage(data=ICON_B64)
+            self.app.iconphoto(True, self._icon)
+        except Exception:
+            pass
+        self.app.attributes("-topmost", True)
+        self.lines, self.idx, self.rot = [], 0, 0
+        self.events = queue.Queue()
         self.auto = tb.BooleanVar(value=True)
-        self._hook = None
         self._build()
-        self._bind_hotkeys()
-        self._install_hook()
+        self._hooks()
+        self._pump()
+        self.app.place_window_center()
 
+    # ---------- 布局 ----------
     def _build(self):
-        pad = {"padx": 14, "pady": (10, 0)}
-        f1 = tb.Frame(self.root); f1.pack(fill="x", **pad)
-        tb.Label(f1, text="物品", width=4).pack(side="left")
+        root = self.app
+        head = tb.Frame(root, padding=(18, 16, 18, 0))
+        head.pack(fill="x")
+        tb.Label(head, text="物品", width=4, anchor="w").pack(side="left")
         self.v_item = tb.StringVar()
-        tb.Entry(f1, textvariable=self.v_item).pack(side="left", fill="x", expand=True, padx=(0, 10))
-        tb.Label(f1, text="话题", width=4).pack(side="left")
+        e1 = tb.Entry(head, textvariable=self.v_item)
+        e1.pack(side="left", fill="x", expand=True)
+        tb.Label(head, text="话题", width=4, anchor="w").pack(side="left", padx=(12, 0))
         self.v_topic = tb.StringVar()
-        tb.Entry(f1, textvariable=self.v_topic).pack(side="left", fill="x", expand=True)
+        e2 = tb.Entry(head, textvariable=self.v_topic)
+        e2.pack(side="left", fill="x", expand=True)
+        e1.bind("<Return>", lambda _e: self.go())
+        e2.bind("<Return>", lambda _e: self.go())
 
-        f2 = tb.Frame(self.root); f2.pack(fill="x", padx=14, pady=(10, 0))
-        tb.Button(f2, text="确认", bootstyle="primary", command=self.go).pack(side="left", fill="x", expand=True)
-        tb.Button(f2, text="换一条", bootstyle="secondary-outline", command=self.rego, width=8).pack(side="left", padx=(8, 0))
+        bar = tb.Frame(root, padding=(18, 12, 18, 0))
+        bar.pack(fill="x")
+        tb.Button(bar, text="确认", bootstyle="primary", width=9,
+                  command=self.go).pack(side="left")
+        tb.Button(bar, text="换一条", bootstyle="secondary-outline", width=7,
+                  command=self.rego).pack(side="left", padx=8)
+        tb.Checkbutton(bar, text="自动换句", variable=self.auto,
+                       bootstyle="round-toggle").pack(side="right")
 
-        self.card = tb.Text(self.root, height=7, wrap="char", font=("Microsoft YaHei UI", 11),
-                            state="disabled", borderwidth=1, relief="solid")
-        self.card.pack(fill="both", expand=True, padx=14, pady=(12, 0))
-        self.card.configure(background="#ffffff")
+        card = tb.Frame(root, padding=(18, 12, 18, 0))
+        card.pack(fill="both", expand=True)
+        self.card = tb.Text(card, height=6, wrap="char", relief="flat", borderwidth=0,
+                            font=("Microsoft YaHei UI", 11), padx=12, pady=10,
+                            state="disabled")
+        self.card.pack(fill="both", expand=True)
+        self.card.configure(background="#f7f8fa", foreground="#2b2b2b")
 
-        f3 = tb.Frame(self.root); f3.pack(fill="x", padx=14, pady=(10, 0))
+        foot = tb.Frame(root, padding=(18, 10, 18, 0))
+        foot.pack(fill="x")
         self.v_pos = tb.StringVar(value="第 0 / 0 句")
-        tb.Label(f3, textvariable=self.v_pos, bootstyle="secondary").pack(side="left")
-        tb.Button(f3, text="复制", bootstyle="secondary-outline", width=6, command=self.copy).pack(side="right")
-        tb.Button(f3, text="下一句", bootstyle="secondary-outline", width=7, command=self.next).pack(side="right", padx=6)
-        tb.Button(f3, text="上一句", bootstyle="secondary-outline", width=7, command=self.prev).pack(side="right")
+        tb.Label(foot, textvariable=self.v_pos, bootstyle="secondary",
+                 font=("Microsoft YaHei UI", 9)).pack(side="left")
+        tb.Button(foot, text="复制", bootstyle="link", width=4,
+                  command=self.copy).pack(side="right")
+        tb.Button(foot, text="下一句", bootstyle="link", width=5,
+                  command=self.next).pack(side="right", padx=2)
+        tb.Button(foot, text="上一句", bootstyle="link", width=5,
+                  command=self.prev).pack(side="right")
 
-        f4 = tb.Frame(self.root); f4.pack(fill="x", padx=14, pady=(12, 12))
-        tb.Checkbutton(f4, text="粘贴后自动换句", variable=self.auto, bootstyle="round-toggle").pack(side="left")
-        self.v_tip = tb.StringVar(value="填好点确认，回游戏 Ctrl+V")
-        tb.Label(f4, textvariable=self.v_tip, bootstyle="secondary").pack(side="right")
+        self.v_src = tb.StringVar(value="")
+        self.v_tip = tb.StringVar(value="就绪 · 填物品与话题")
+        bottom = tb.Frame(root, padding=(18, 2, 18, 10))
+        bottom.pack(fill="x")
+        tb.Label(bottom, textvariable=self.v_src, bootstyle="secondary",
+                 font=("Microsoft YaHei UI", 9), anchor="w").pack(fill="x")
+        tb.Label(bottom, textvariable=self.v_tip, bootstyle="secondary",
+                 font=("Microsoft YaHei UI", 9), anchor="w").pack(fill="x", pady=(2, 0))
 
-    # --- 数据动作 ---
+    # ---------- 行为 ----------
+    def _safe(self, fn):
+        try:
+            fn()
+        except Exception as ex:
+            import traceback
+            self.v_tip.set("出错：%s" % ex)
+            traceback.print_exc()
+            try:
+                from tkinter import messagebox
+                messagebox.showerror(APP, "%s\n\n%s" % (ex, traceback.format_exc()[-600:]))
+            except Exception:
+                pass
+
     def go(self):
+        self._safe(self._go)
+
+    def _go(self):
         lines, used = build(self.v_item.get(), self.v_topic.get(), 0)
         if not lines:
-            self.v_tip.set("没匹配到，换个词试试"); return
-        self.lines, self.idx = lines, 0
-        self._show()
-        set_clip(self.lines[0])
-        self.idx = 1
-        self._pos()
-        self.v_tip.set("已复制第 1 句，回游戏 Ctrl+V")
-        self.root.after(600, self.root.withdraw)
+            self.v_tip.set("没匹配到，换个词试试")
+            return
+        self.lines, self.idx, self.rot = lines, 1, 0
+        set_clip(lines[0])
+        self._render()
+        self.v_tip.set("第 1 句已复制 · 回游戏 Ctrl+V")
+        self.app.after(700, self.app.withdraw)
 
     def rego(self):
-        if not self.lines: return
-        lines, _ = build(self.v_item.get(), self.v_topic.get(), self.idx + 1)
-        if lines:
-            self.lines, self.idx = lines, 1
-            set_clip(lines[0]); self._show(); self._pos()
-            self.v_tip.set("已换一条，回游戏 Ctrl+V")
-            self.root.after(600, self.root.withdraw)
+        self._safe(self._rego)
 
-    def _show(self):
+    def _rego(self):
+        if not self.lines:
+            self._go(); return
+        self.rot += 1
+        lines, used = build(self.v_item.get(), self.v_topic.get(), self.rot)
+        if not lines:
+            return
+        self.lines, self.idx = lines, 1
+        set_clip(lines[0])
+        self._render()
+        self.v_tip.set("已换一条 · 第 1 句已复制")
+        self.app.after(700, self.app.withdraw)
+
+    def _render(self):
+        cur = self.lines[self.idx - 1] if 0 < self.idx <= len(self.lines) else ""
         self.card.configure(state="normal")
         self.card.delete("1.0", "end")
-        self.card.insert("end", self.lines[self.idx - 1] if self.idx else "")
+        self.card.insert("end", cur)
+        self.card.configure(state="disabled")
+        self.v_pos.set("第 %d / %d 句" % (max(1, self.idx), len(self.lines)))
 
-    def _pos(self):
-        self.v_pos.set("第 %d / %d 句" % (min(self.idx, len(self.lines)), len(self.lines)))
-
-    def next(self, event=None):
+    def next(self):
         if not self.lines: return
         if self.idx < len(self.lines):
             set_clip(self.lines[self.idx]); self.idx += 1
         else:
             set_clip(self.lines[-1])
-        self._show(); self._pos()
+        self._render()
 
-    def prev(self, event=None):
+    def prev(self):
         if not self.lines: return
         self.idx = max(1, self.idx - 1)
-        set_clip(self.lines[self.idx - 1]); self._show(); self._pos()
+        set_clip(self.lines[self.idx - 1]); self._render()
 
     def copy(self):
-        if self.lines:
-            set_clip(self.lines[max(0, self.idx - 1)])
-            self.v_tip.set("已复制")
+        if self.lines and 0 < self.idx <= len(self.lines):
+            set_clip(self.lines[self.idx - 1]); self.v_tip.set("已复制")
 
-    # --- 钩子 ---
-    def _install_hook(self):
-        def cb(nCode, wParam, kb):
-            try:
-                if nCode == 0 and wParam == WM_KEYDOWN and kb.contents.vkCode in (VK_V, VK_INSERT):
-                    if user32.GetAsyncKeyState(VK_CONTROL) & 0x8000:
-                        self.root.after(170, self._after_paste)
-            except Exception:
-                pass
-            return user32.CallNextHookEx(None, nCode, wParam, kb)
-        self._proc = HOOKPROC(cb)
-        self._hook = user32.SetWindowsHookExW(WH_KEYBOARD_LL, self._proc, None, 0)
-        def loop():
-            msg = wintypes.MSG()
-            while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
-                user32.TranslateMessage(ctypes.byref(msg))
-                user32.DispatchMessageW(ctypes.byref(msg))
-        threading.Thread(target=loop, daemon=True).start()
+    # ---------- 钩子与轮询 ----------
+    def _hooks(self):
+        self._prev_v = False
+
+    def _poll_keys(self):
+        try:
+            down = bool(user32.GetAsyncKeyState(VK_V) & 0x8000) or bool(user32.GetAsyncKeyState(VK_INSERT) & 0x8000)
+            ctrl = bool(user32.GetAsyncKeyState(VK_CONTROL) & 0x8000) or bool(user32.GetAsyncKeyState(VK_MENU) & 0x8000)
+            if down and not self._prev_v and ctrl:
+                self.events.put("paste")
+            self._prev_v = down
+        except Exception:
+            pass
+
+    def _pump(self):
+        self._poll_keys()
+        try:
+            while True:
+                ev = self.events.get_nowait()
+                if ev == "paste" and self.auto.get() and self.lines:
+                    self.app.after(170, self._after_paste)
+                elif ev == "show":
+                    self.app.deiconify(); self.app.lift()
+        except queue.Empty:
+            pass
+        self.app.after(45, self._pump)
 
     def _after_paste(self):
-        if self.auto.get() and self.lines and self.idx < len(self.lines):
-            set_clip(self.lines[self.idx]); self.idx += 1; self._pos()
-            if not self.root.winfo_viewable():
-                pass
-
-    def _bind_hotkeys(self):
-        self.root.bind_all("<F9>", lambda e: self.next())
-        self.root.bind_all("<F8>", lambda e: self.next())
-        def show():
-            self.root.deiconify(); self.root.lift()
-        self.root.bind_all("<F7>", lambda e: show())
+        if self.lines and self.idx < len(self.lines):
+            set_clip(self.lines[self.idx]); self.idx += 1
+            self._render()
 
     def run(self):
-        self.root.mainloop()
+        self.app.mainloop()
+
+def selftest(item, topic):
+    lines, used = build(item, topic)
+    print("HIT:", [(e["game"], e["name"], e["kind"]) for e in used])
+    ok = set_clip(lines[0]) if lines else False
+    for i, l in enumerate(lines, 1):
+        print("%d %s" % (i, l))
+    back = get_clip()
+    print("CLIP_MATCH:", back == (lines[0] if lines else ""), "| set_ok:", ok)
+    return 0 if (lines and back == lines[0]) else 1
+
+def uitest(item, topic):
+    """无交互自检：建窗 -> 确认 -> 校验剪贴板 -> 推进一句 -> 校验"""
+    app = App()
+    app.v_item.set(item)
+    app.v_topic.set(topic)
+    res = {"ok": False}
+    def phase1():
+        app.go()
+        res["l1"] = get_clip()
+        res["e0"] = app.lines[0] if app.lines else ""
+    def phase2():
+        app.next()
+        res["l2"] = get_clip()
+        res["e1"] = app.lines[1] if len(app.lines) > 1 else ""
+        res["ok"] = (res["l1"] == res["e0"] and res["e1"] != "" and res["l2"] == res["e1"])
+        print("L1==line1:", res["l1"] == res["e0"])
+        print("L2==line2:", res["l2"] == res["e1"])
+        print("UITEST:", "PASS" if res["ok"] else "FAIL")
+        app.app.destroy()
+    app.app.after(600, phase1)
+    app.app.after(1400, phase2)
+    app.app.mainloop()
+    return 0 if res["ok"] else 2
 
 if __name__ == "__main__":
-    ap = argparse.ArgumentParser(); ap.add_argument("--dump"); a = ap.parse_args()
-    if a.dump:
-        lines, used = build(a.dump, "", 0)
-        print("HIT:", [(e["game"], e["name"], e["kind"]) for e in used])
-        for i, l in enumerate(lines, 1): print(i, l)
-    else:
-        App().run()
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--dump", nargs="?")
+    ap.add_argument("--topic", default="")
+    ap.add_argument("--uitest", nargs="?")
+    a = ap.parse_args()
+    if a.uitest is not None:
+        sys.exit(uitest(a.uitest, a.topic))
+    if a.dump is not None:
+        sys.exit(selftest(a.dump, a.topic))
+    App().run()
