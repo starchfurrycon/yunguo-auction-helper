@@ -1,166 +1,69 @@
 # -*- coding: utf-8 -*-
-"""云果拍卖助手 — 星布谷地 梗力收购 原文微调助手
-纯视觉：截屏 -> OCR -> 匹配圣经 -> 原文微调 -> 填词。
-不注入、不读内存、不联网、不落盘。
+"""云果拍卖助手 v2 — 星布谷地「梗力收购」圣经句组
+输入物品与话题 -> 匹配一条圣经 -> 拆成句组 -> 逐句进剪贴板，粘贴后自动换下一句。
+不截图、不识别、不联网、不写盘。
 """
-import os, sys, json, time, queue, threading, ctypes, argparse
+import re, sys, json, time, threading, ctypes, argparse
 from ctypes import wintypes
 
-APP = "云果拍卖助手"
-VER = "1.0.0"
+APP, VER = "云果拍卖助手", "2.0.0"
 DATA = __DATA__
-
-# ---------------- 数据 ----------------
 ENTRIES = DATA["entries"]
-KUANG = DATA["kuang"]          # 黑称 -> 巧称
-BAN = DATA["ban"]              # 严禁出现的字面（辱骂型）
+KUANG = DATA["kuang"]
+BAN = DATA["ban"]
 
-# ---------------- Win32 ----------------
 user32 = ctypes.WinDLL("user32", use_last_error=True)
-gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
-try:
-    ctypes.windll.shcore.SetProcessDpiAwareness(2)
+try: ctypes.windll.shcore.SetProcessDpiAwareness(2)
 except Exception:
     try: user32.SetProcessDPIAware()
     except Exception: pass
 
-SRCCOPY = 0x00CC0020
-DIB_RGB_COLORS = 0
-BI_RGB = 0
+# ---------------- 剪贴板 ----------------
+k32 = ctypes.windll.kernel32
+k32.GlobalAlloc.restype = ctypes.c_void_p
+k32.GlobalLock.restype = ctypes.c_void_p
+k32.GlobalLock.argtypes = [ctypes.c_void_p]
+k32.GlobalUnlock.argtypes = [ctypes.c_void_p]
 
-class BITMAPINFOHEADER(ctypes.Structure):
-    _fields_ = [("biSize", wintypes.DWORD), ("biWidth", wintypes.LONG),
-                ("biHeight", wintypes.LONG), ("biPlanes", wintypes.WORD),
-                ("biBitCount", wintypes.WORD), ("biCompression", wintypes.DWORD),
-                ("biSizeImage", wintypes.DWORD), ("biXPelsPerMeter", wintypes.LONG),
-                ("biYPelsPerMeter", wintypes.LONG), ("biClrUsed", wintypes.DWORD),
-                ("biClrImportant", wintypes.DWORD)]
+def set_clip(text):
+    for _ in range(5):
+        if user32.OpenClipboard(None):
+            break
+        time.sleep(0.05)
+    else:
+        return False
+    try:
+        user32.EmptyClipboard()
+        buf = ctypes.create_unicode_buffer(text)
+        h = k32.GlobalAlloc(0x0002, ctypes.sizeof(buf))
+        p = k32.GlobalLock(ctypes.c_void_p(h))
+        ctypes.memmove(p, buf, ctypes.sizeof(buf))
+        k32.GlobalUnlock(ctypes.c_void_p(h))
+        user32.SetClipboardData(13, ctypes.c_void_p(h))
+    finally:
+        user32.CloseClipboard()
+    return True
 
-class BITMAPINFO(ctypes.Structure):
-    _fields_ = [("bmiHeader", BITMAPINFOHEADER), ("bmiColors", wintypes.DWORD * 3)]
-
-def grab(x, y, w, h):
-    """GDI 截屏，返回 BGRA 原始字节（无文件）"""
-    hdc = user32.GetDC(None)
-    mdc = gdi32.CreateCompatibleDC(hdc)
-    bmp = gdi32.CreateCompatibleBitmap(hdc, w, h)
-    gdi32.SelectObject(mdc, bmp)
-    gdi32.BitBlt(mdc, 0, 0, w, h, hdc, x, y, SRCCOPY)
-    bi = BITMAPINFO()
-    bi.bmiHeader.biSize = ctypes.sizeof(BITMAPINFOHEADER)
-    bi.bmiHeader.biWidth = w
-    bi.bmiHeader.biHeight = -h
-    bi.bmiHeader.biPlanes = 1
-    bi.bmiHeader.biBitCount = 32
-    bi.bmiHeader.biCompression = BI_RGB
-    buf = ctypes.create_string_buffer(w * h * 4)
-    gdi32.GetDIBits(mdc, bmp, 0, h, buf, ctypes.byref(bi), DIB_RGB_COLORS)
-    gdi32.DeleteObject(bmp); gdi32.DeleteDC(mdc); user32.ReleaseDC(None, hdc)
-    return buf.raw
-
-# ---------------- OCR ----------------
-_engine = None
-def ocr_engine():
-    global _engine
-    if _engine is None:
-        from winsdk.windows.media.ocr import OcrEngine
-        from winsdk.windows.globalization import Language
-        _engine = OcrEngine.try_create_from_language(Language("zh-Hans-CN")) \
-               or OcrEngine.try_create_from_user_profile_languages()
-    return _engine
-
-def ocr_bgra(raw, w, h):
-    """BGRA -> 文本行 [(text, x, y, w, h)]"""
-    import asyncio
-    from winsdk.windows.graphics.imaging import SoftwareBitmap, BitmapPixelFormat, BitmapAlphaMode
-    from winsdk.windows.storage.streams import DataWriter
-    dw = DataWriter(); dw.write_bytes(raw); buf = dw.detach_buffer()
-    bmp = SoftwareBitmap.create_copy_from_buffer(buf, BitmapPixelFormat.BGRA8, w, h, BitmapAlphaMode.IGNORE)
-    eng = ocr_engine()
-    async def _run():
-        return await eng.recognize_async(bmp)
-    res = asyncio.run(_run())
-    out = []
-    for line in res.lines:
-        r = line.words[0].bounding_rect
-        rects = [x.bounding_rect for x in line.words]
-        x0 = min(rr.x for rr in rects); y0 = min(rr.y for rr in rects)
-        x1 = max(rr.x + rr.width for rr in rects); y1 = max(rr.y + rr.height for rr in rects)
-        out.append((line.text, int(x0), int(y0), int(x1 - x0), int(y1 - y0)))
-    out.sort(key=lambda t: (t[2] // 12, t[1]))
-    return out
-
-# ---------------- 文本处理 ----------------
-import re
-CJK = re.compile(r"[\u4e00-\u9fff]")
-def norm(s):
-    s = s.replace("\u3000", " ")
-    s = re.sub(r"(?<=[\u4e00-\u9fff]) (?=[\u4e00-\u9fff])", "", s)
-    s = re.sub(r"(?<=[0-9]) (?=[0-9])", "", s)
+# ---------------- 预处理 ----------------
+MEASURE = "个只把条张本块根袋瓶碗盏颗枚件双匹口朵粒片串盒箱包台部辆架支面罐"
+def clean_item(s):
+    s = (s or "").strip()
+    s = re.sub(r"^[一两二三四五六七八九十几0-9]+\s*[" + MEASURE + r"]\s*的?", "", s)
+    s = re.sub(r"^(这|那)[个只条张本把袋瓶碗块根](的)?", "", s)
     return s.strip()
 
-Q_KEYS = ("？", "?", "么", "为什么", "凭什么", "怎么", "难道", "确定", "是不是", "能证明", "有什么用")
-TOPIC_KEYS = ("收购主题", "主题", "今日主题", "本场", "竞价")
-WANT_KEYS = ("想收购", "收购品", "理想的", "要收购", "收购的是", "今天的收购")
-MINE_KEYS = ("你的收购品", "已提交", "你提交", "我的收购品", "出售", "准备卖出")
-
-def pick(lines, keys, exclude=None):
-    for i, (t, *_rest) in enumerate(lines):
-        tt = norm(t)
-        if any(k in tt for k in keys):
-            if exclude and any(k in tt for k in exclude):
-                continue
-            # 取冒号后的内容
-            for sep in ("：", ":"):
-                if sep in tt:
-                    v = tt.rsplit(sep, 1)[1].strip()
-                    v = re.sub(r"^(今日|本场|今天|当前)?(收购)?(主题|话题)[：: ]*", "", v).strip()
-                    if 1 < len(v) <= 30:
-                        return v
-            return tt[:30]
-    return ""
-
-def parse(lines):
-    texts = [norm(t) for t, *_ in lines]
-    topic = pick(lines, TOPIC_KEYS)
-    want = pick(lines, WANT_KEYS, exclude=TOPIC_KEYS)
-    mine = pick(lines, MINE_KEYS)
-    qs = [t for t in texts if any(k in t for k in Q_KEYS)]
-    q = re.sub(r"^[^：:]{1,6}[：:]", "", qs[-1])[:60] if qs else ""
-    return topic, want, mine, q, texts
-
-# ---------------- 匹配与生成 ----------------
-UNIT_MAP = [("辣椒","袋"),("种子","粒"),("麦","把"),("花","朵"),("鱼","条"),("汤","碗"),
-            ("酒","瓶"),("书","本"),("纸","张"),("票","张"),("椅子","把"),("凳","把"),
-            ("菇","朵"),("菌","朵"),("石","块"),("矿","块"),("木","根"),("刀","把"),
-            ("伞","把"),("表","块"),("钟","个"),("杯","个"),("咖啡","杯"),("玩偶","个"),
+UNIT_MAP = [("辣椒","袋"),("椒","袋"),("种子","粒"),("麦","把"),("花","朵"),("鱼","条"),
+            ("汤","碗"),("酒","瓶"),("书","本"),("纸","张"),("票","张"),("椅子","把"),
+            ("凳","把"),("菇","朵"),("菌","朵"),("石","块"),("矿","块"),("木","根"),
+            ("刀","把"),("伞","把"),("钟","个"),("表","块"),("咖啡","杯"),("玩偶","个"),
             ("立牌","个"),("徽章","枚"),("药","份"),("布","匹"),("衣","件"),("鞋","双"),
-            ("箱","个"),("锅","口"),("灯","盏"),("星","颗"),("糖","颗"),("果","颗"),
-            ("椒","袋"),("干货","袋"),("肉","块"),("饼","张"),("面","把"),("米","袋"),
-            ("茶","罐"),("笔","支"),("琴","把"),("扇","把"),("旗","面")]
+            ("锅","口"),("灯","盏"),("星","颗"),("糖","颗"),("果","颗"),("肉","块"),
+            ("饼","张"),("面","把"),("米","袋"),("茶","罐"),("笔","支"),("扇","把"),
+            ("干货","袋"),("家具","件"),("椅子","把")]
 def unit_of(item):
     for k, u in UNIT_MAP:
         if k in item: return u
     return "个"
-
-MEASURE = "个只把条张本块根袋瓶碗盏颗枚件双匹口朵粒片串盒箱包台部辆架"
-def clean_item(s):
-    s = (s or "").strip()
-    s = re.sub(r"^[一两二三四五六七八九十几0-9]+s*[" + MEASURE + r"]s*的?", "", s)
-    s = re.sub(r"^(这|那)[个只条张本把袋瓶碗块根](的)?", "", s)
-    return s.strip() or "这件东西"
-
-def score_entry(e, fields):
-    s = 0
-    topic, want, mine, q = fields
-    for tag in e["tags"]:
-        if tag and tag in (mine or ""): s += 4
-        if tag and tag in (want or ""): s += 4
-        if tag and tag in (topic or ""): s += 3
-        if tag and tag in (q or ""): s += 1
-    for tag in e["tags"]:
-        if tag and tag in e["name"]: s += 1
-    return s
 
 def sanitize(s):
     for bad in BAN:
@@ -169,202 +72,197 @@ def sanitize(s):
         s = s.replace(k, v)
     return s
 
-def gen(item, fields, seed=0, prefer=None):
-    item = clean_item(item)
-    pool = [e for e in ENTRIES if e.get("recipes")]
-    if prefer:
-        pool = [e for e in pool if e["id"] == prefer] or pool
-    scored = sorted(((score_entry(e, fields), e) for e in pool), key=lambda t: -t[0])
-    best = [e for s, e in scored if s == scored[0][0]] or [scored[0][1]]
-    e = best[seed % len(best)]
-    r = e["recipes"][seed % len(e["recipes"])]
-    body = r["b"].replace("{ITEM}", item).replace("{UNIT}", unit_of(item))
-    return sanitize(body), e
+SPLIT = re.compile(r"(?<=[。！？；!?;])")
+def to_lines(text):
+    out = []
+    for chunk in text.split("\n"):
+        for s in SPLIT.split(chunk):
+            s = sanitize(s.strip())
+            if len(s) >= 5:
+                out.append(s)
+    return out
 
-# ---------------- 输入 ----------------
-VK_CONTROL, VK_V, VK_RETURN = 0x11, 0x56, 0x0D
-def paste_text(s):
-    try:
-        r = ctypes.windll.user32.OpenClipboard(0)
-        if r:
-            ctypes.windll.user32.EmptyClipboard()
-            data = ctypes.create_unicode_buffer(s)
-            GMEM_MOVEABLE = 0x0002
-            k32 = ctypes.windll.kernel32
-            k32.GlobalAlloc.restype = ctypes.c_void_p
-            h = k32.GlobalAlloc(GMEM_MOVEABLE, ctypes.sizeof(data))
-            p = k32.GlobalLock(ctypes.c_void_p(h))
-            ctypes.memmove(p, data, ctypes.sizeof(data))
-            k32.GlobalUnlock(ctypes.c_void_p(h))
-            ctypes.windll.user32.SetClipboardData(13, ctypes.c_void_p(h))
-            ctypes.windll.user32.CloseClipboard()
-    except Exception:
-        pass
-    time.sleep(0.05)
-    user32.keybd_event(VK_CONTROL, 0, 0, 0)
-    user32.keybd_event(VK_V, 0, 0, 0)
-    user32.keybd_event(VK_V, 0, 2, 0)
-    user32.keybd_event(VK_CONTROL, 0, 2, 0)
+def score(e, item, topic):
+    s = 0
+    for tag in e.get("tags", []):
+        if tag and tag in (item or ""): s += 8
+        if tag and tag in (topic or ""): s += 5
+    if e.get("name") and e["name"] in ((item or "") + (topic or "")): s += 12
+    if e.get("game") == "通用": s -= 3
+    return s
 
-# ---------------- 主界面 ----------------
-import tkinter as tk
-from tkinter import ttk, scrolledtext
+def build(item_raw, topic_raw, rotate=0):
+    item = clean_item(item_raw)
+    unit = unit_of(item)
+    cands = sorted(((score(e, item, topic_raw), e) for e in ENTRIES), key=lambda t: -t[0])
+    if cands and cands[0][0] <= 0:
+        cands = sorted(((score(e, item, topic_raw) + (4 if e.get("kind") == "典籍" else 0), e)
+                        for e in ENTRIES), key=lambda t: -t[0])
+    best = cands[0][0] if cands else 0
+    floor = max(4, best - 6)
+    top = [e for sc, e in cands[:6] if sc >= floor] or [cands[0][1]]
+    if rotate:
+        top = top[rotate % len(top):] + top[:rotate % len(top)]
+    lines, used = [], []
+    for e in top:
+        swap = e.get("swap") or {}
+        for s in to_lines(e.get("text", "")):
+            for k, v in swap.items():
+                s = s.replace(k, v)
+            s = s.replace("{ITEM}", item).replace("{UNIT}", unit)
+            if s not in lines:
+                lines.append(s)
+                if e not in used: used.append(e)
+        if len(lines) >= 4:
+            break
+    return lines[:10], used
+
+# ---------------- 键盘钩子 ----------------
+WH_KEYBOARD_LL, WM_KEYDOWN, VK_CONTROL, VK_V, VK_INSERT = 13, 0x0100, 0x11, 0x56, 0x2D
+class KBD(ctypes.Structure):
+    _fields_ = [("vkCode", wintypes.DWORD), ("scanCode", wintypes.DWORD),
+                ("flags", wintypes.DWORD), ("time", wintypes.DWORD),
+                ("dwExtraInfo", ctypes.c_void_p)]
+HOOKPROC = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_int, wintypes.WPARAM, ctypes.POINTER(KBD))
+
+# ---------------- 界面 ----------------
+import ttkbootstrap as tb
+from ttkbootstrap.constants import *
 
 class App:
     def __init__(self):
-        self.root = tk.Tk()
-        self.root.title(APP + " v" + VER)
-        self.root.geometry("760x560+60+60")
+        self.style = tb.Style(theme="cosmo")
+        self.root = self.style.master
+        self.root.title(APP)
+        self.root.geometry("470x390")
+        self.root.resizable(False, False)
         self.root.attributes("-topmost", True)
-        self.region = None
-        self.last = None
-        self.seed = 0
-        self.q = queue.Queue()
+        self.lines, self.idx = [], 0
+        self.auto = tb.BooleanVar(value=True)
+        self._hook = None
         self._build()
-        self._hotkeys()
-        self.root.after(80, self._pump)
+        self._bind_hotkeys()
+        self._install_hook()
 
     def _build(self):
-        bar = ttk.Frame(self.root, padding=6); bar.pack(fill="x")
-        self.status = tk.StringVar(value="F7 框选区域 · F8 识别 · F10 换一句 · F9 填入 · 不联网不落盘")
-        ttk.Label(bar, textvariable=self.status, foreground="#7a4a2a").pack(side="left")
-        body = ttk.Frame(self.root, padding=(6, 0)); body.pack(fill="both", expand=True)
-        left = ttk.LabelFrame(body, text="识别原文（OCR）"); left.pack(side="left", fill="both", expand=True)
-        self.txt = scrolledtext.ScrolledText(left, height=18, font=("Microsoft YaHei UI", 9))
-        self.txt.pack(fill="both", expand=True, padx=4, pady=4)
-        right = ttk.LabelFrame(body, text="四项要素（可手改）"); right.pack(side="left", fill="both", padx=(6, 0))
-        self.v_topic = tk.StringVar(); self.v_want = tk.StringVar()
-        self.v_mine = tk.StringVar(); self.v_q = tk.StringVar()
-        for label, var in (("话题／主题", self.v_topic), ("理想物品", self.v_want),
-                           ("我的物品", self.v_mine), ("拍卖问题", self.v_q)):
-            f = ttk.Frame(right); f.pack(fill="x", pady=3)
-            ttk.Label(f, text=label, width=8).pack(side="left")
-            ttk.Entry(f, textvariable=var, width=22).pack(side="left", fill="x", expand=True)
-        gen = ttk.LabelFrame(self.root, text="圣经微调（原文改写≤3处）", padding=4)
-        gen.pack(fill="both", expand=True, padx=6, pady=4)
-        self.out = tk.Text(gen, height=8, font=("Microsoft YaHei UI", 10), wrap="char")
-        self.out.pack(fill="both", expand=True)
-        self.v_src = tk.StringVar(value="")
-        ttk.Label(gen, textvariable=self.v_src, foreground="#666").pack(anchor="w")
-        btns = ttk.Frame(self.root, padding=6); btns.pack(fill="x")
-        for text, cmd in (("框选 F7", self.choose_region), ("识别 F8", self.capture),
-                          ("换一句 F10", self.regen), ("填入 F9", self.fill), ("复制", self.copy)):
-            ttk.Button(btns, text=text, command=cmd, width=11).pack(side="left", padx=3)
-        self.top = tk.BooleanVar(value=True)
-        ttk.Checkbutton(btns, text="置顶", variable=self.top,
-                        command=lambda: self.root.attributes("-topmost", self.top.get())).pack(side="right")
+        pad = {"padx": 14, "pady": (10, 0)}
+        f1 = tb.Frame(self.root); f1.pack(fill="x", **pad)
+        tb.Label(f1, text="物品", width=4).pack(side="left")
+        self.v_item = tb.StringVar()
+        tb.Entry(f1, textvariable=self.v_item).pack(side="left", fill="x", expand=True, padx=(0, 10))
+        tb.Label(f1, text="话题", width=4).pack(side="left")
+        self.v_topic = tb.StringVar()
+        tb.Entry(f1, textvariable=self.v_topic).pack(side="left", fill="x", expand=True)
 
-    # ---- 区域选择 ----
-    def choose_region(self):
-        self.root.withdraw()
-        time.sleep(0.25)
-        sel = tk.Toplevel()
-        sel.attributes("-fullscreen", True, "-alpha", 0.25, "-topmost", True)
-        sel.configure(bg="black")
-        cv = tk.Canvas(sel, bg="black", highlightthickness=0); cv.pack(fill="both", expand=True)
-        cv.create_text(30, 24, text="拖拽框选拍卖会对话区域，Esc 取消", fill="white",
-                       font=("Microsoft YaHei UI", 14), anchor="w")
-        box = {}
-        def down(e): box["x"], box["y"] = e.x_root, e.y_root; box["r"] = cv.create_rectangle(e.x, e.y, e.x, e.y, outline="#ffb347", width=3)
-        def move(e):
-            if "r" in box: cv.coords(box["r"], box["x"], box["y"], e.x_root, e.y_root)
-        def up(e):
-            x0, y0 = min(box["x"], e.x_root), min(box["y"], e.y_root)
-            w, h = abs(e.x_root - box["x"]), abs(e.y_root - box["y"])
-            if w > 40 and h > 30:
-                self.region = (x0, y0, w, h)
-                self.status.set("已框选 %dx%d @ (%d,%d)" % (w, h, x0, y0))
-            sel.destroy(); self.root.deiconify()
-        cv.bind("<ButtonPress-1>", down); cv.bind("<B1-Motion>", move); cv.bind("<ButtonRelease-1>", up)
-        sel.bind("<Escape>", lambda e: (sel.destroy(), self.root.deiconify()))
+        f2 = tb.Frame(self.root); f2.pack(fill="x", padx=14, pady=(10, 0))
+        tb.Button(f2, text="确认", bootstyle="primary", command=self.go).pack(side="left", fill="x", expand=True)
+        tb.Button(f2, text="换一条", bootstyle="secondary-outline", command=self.rego, width=8).pack(side="left", padx=(8, 0))
 
-    # ---- 识别 ----
-    def capture(self):
-        if not self.region:
-            self.status.set("先按 F7 框选拍卖会对话区域"); return
-        x, y, w, h = self.region
-        try:
-            raw = grab(x, y, w, h)
-            lines = ocr_bgra(raw, w, h)
-        except Exception as e:
-            self.status.set("OCR 失败：%s" % e); return
-        self.last = lines
-        self.txt.delete("1.0", "end")
-        for t, *_ in lines:
-            self.txt.insert("end", norm(t) + "\n")
-        topic, want, mine, q, _ = parse(lines)
-        if topic: self.v_topic.set(topic)
-        if want: self.v_want.set(want)
-        if mine: self.v_mine.set(mine)
-        if q: self.v_q.set(q)
-        self.status.set("识别 %d 行 · 已匹配" % len(lines))
-        self.regen()
+        self.card = tb.Text(self.root, height=7, wrap="char", font=("Microsoft YaHei UI", 11),
+                            state="disabled", borderwidth=1, relief="solid")
+        self.card.pack(fill="both", expand=True, padx=14, pady=(12, 0))
+        self.card.configure(background="#ffffff")
 
-    def regen(self):
-        item = self.v_mine.get().strip() or self.v_want.get().strip()
-        fields = (self.v_topic.get(), self.v_want.get(), self.v_mine.get(), self.v_q.get())
-        body, e = gen(item, fields, self.seed)
-        self.seed += 1
-        self.out.delete("1.0", "end"); self.out.insert("end", body)
-        self.v_src.set("来源：%s／%s · %s · %s" % (e["game"], e["name"], e["kind"], e["src"][:40]))
+        f3 = tb.Frame(self.root); f3.pack(fill="x", padx=14, pady=(10, 0))
+        self.v_pos = tb.StringVar(value="第 0 / 0 句")
+        tb.Label(f3, textvariable=self.v_pos, bootstyle="secondary").pack(side="left")
+        tb.Button(f3, text="复制", bootstyle="secondary-outline", width=6, command=self.copy).pack(side="right")
+        tb.Button(f3, text="下一句", bootstyle="secondary-outline", width=7, command=self.next).pack(side="right", padx=6)
+        tb.Button(f3, text="上一句", bootstyle="secondary-outline", width=7, command=self.prev).pack(side="right")
 
-    def fill(self):
-        s = self.out.get("1.0", "end").strip()
-        if not s: return
-        paste_text(s)
-        self.status.set("已填入（剪贴板粘贴）")
+        f4 = tb.Frame(self.root); f4.pack(fill="x", padx=14, pady=(12, 12))
+        tb.Checkbutton(f4, text="粘贴后自动换句", variable=self.auto, bootstyle="round-toggle").pack(side="left")
+        self.v_tip = tb.StringVar(value="填好点确认，回游戏 Ctrl+V")
+        tb.Label(f4, textvariable=self.v_tip, bootstyle="secondary").pack(side="right")
+
+    # --- 数据动作 ---
+    def go(self):
+        lines, used = build(self.v_item.get(), self.v_topic.get(), 0)
+        if not lines:
+            self.v_tip.set("没匹配到，换个词试试"); return
+        self.lines, self.idx = lines, 0
+        self._show()
+        set_clip(self.lines[0])
+        self.idx = 1
+        self._pos()
+        self.v_tip.set("已复制第 1 句，回游戏 Ctrl+V")
+        self.root.after(600, self.root.withdraw)
+
+    def rego(self):
+        if not self.lines: return
+        lines, _ = build(self.v_item.get(), self.v_topic.get(), self.idx + 1)
+        if lines:
+            self.lines, self.idx = lines, 1
+            set_clip(lines[0]); self._show(); self._pos()
+            self.v_tip.set("已换一条，回游戏 Ctrl+V")
+            self.root.after(600, self.root.withdraw)
+
+    def _show(self):
+        self.card.configure(state="normal")
+        self.card.delete("1.0", "end")
+        self.card.insert("end", self.lines[self.idx - 1] if self.idx else "")
+
+    def _pos(self):
+        self.v_pos.set("第 %d / %d 句" % (min(self.idx, len(self.lines)), len(self.lines)))
+
+    def next(self, event=None):
+        if not self.lines: return
+        if self.idx < len(self.lines):
+            set_clip(self.lines[self.idx]); self.idx += 1
+        else:
+            set_clip(self.lines[-1])
+        self._show(); self._pos()
+
+    def prev(self, event=None):
+        if not self.lines: return
+        self.idx = max(1, self.idx - 1)
+        set_clip(self.lines[self.idx - 1]); self._show(); self._pos()
 
     def copy(self):
-        s = self.out.get("1.0", "end").strip()
-        self.root.clipboard_clear(); self.root.clipboard_append(s)
-        self.status.set("已复制")
+        if self.lines:
+            set_clip(self.lines[max(0, self.idx - 1)])
+            self.v_tip.set("已复制")
 
-    # ---- 热键 ----
-    def _hotkeys(self):
-        mod, keys = 0, {0xB8: "f8", 0xB9: "f9", 0xBA: "f10", 0xB7: "f7"}  # F7..F10
-        for vk, name in keys.items():
-            user32.RegisterHotKey(None, vk, mod, vk)
+    # --- 钩子 ---
+    def _install_hook(self):
+        def cb(nCode, wParam, kb):
+            try:
+                if nCode == 0 and wParam == WM_KEYDOWN and kb.contents.vkCode in (VK_V, VK_INSERT):
+                    if user32.GetAsyncKeyState(VK_CONTROL) & 0x8000:
+                        self.root.after(170, self._after_paste)
+            except Exception:
+                pass
+            return user32.CallNextHookEx(None, nCode, wParam, kb)
+        self._proc = HOOKPROC(cb)
+        self._hook = user32.SetWindowsHookExW(WH_KEYBOARD_LL, self._proc, None, 0)
         def loop():
             msg = wintypes.MSG()
-            while user32.GetMessageW(ctypes.byref(msg), None, 0, 0):
-                if msg.message == 0x0312:
-                    self.q.put(keys.get(msg.wParam, ""))
+            while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+                user32.TranslateMessage(ctypes.byref(msg))
+                user32.DispatchMessageW(ctypes.byref(msg))
         threading.Thread(target=loop, daemon=True).start()
 
-    def _pump(self):
-        try:
-            while True:
-                k = self.q.get_nowait()
-                if k == "f7": self.choose_region()
-                elif k == "f8": self.capture()
-                elif k == "f10": self.regen()
-                elif k == "f9": self.fill()
-        except queue.Empty:
-            pass
-        self.root.after(90, self._pump)
+    def _after_paste(self):
+        if self.auto.get() and self.lines and self.idx < len(self.lines):
+            set_clip(self.lines[self.idx]); self.idx += 1; self._pos()
+            if not self.root.winfo_viewable():
+                pass
+
+    def _bind_hotkeys(self):
+        self.root.bind_all("<F9>", lambda e: self.next())
+        self.root.bind_all("<F8>", lambda e: self.next())
+        def show():
+            self.root.deiconify(); self.root.lift()
+        self.root.bind_all("<F7>", lambda e: show())
 
     def run(self):
         self.root.mainloop()
 
-def selftest(png):
-    from PIL import Image
-    im = Image.open(png).convert("RGBA")
-    w, h = im.size
-    a = bytearray(im.tobytes())
-    a[0::4], a[2::4] = a[2::4], a[0::4]
-    lines = ocr_bgra(bytes(a), w, h)
-    for t, *_ in lines: print("OCR:", norm(t))
-    topic, want, mine, q, _ = parse(lines)
-    print("TOPIC:", topic, "| WANT:", want, "| MINE:", mine, "| Q:", q)
-    body, e = gen(mine or want, (topic, want, mine, q), 0)
-    print("BIBLE:", e["game"], e["name"], e["kind"])
-    print("OUT:", body)
-
 if __name__ == "__main__":
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--selftest")
-    a = ap.parse_args()
-    if a.selftest:
-        selftest(a.selftest)
+    ap = argparse.ArgumentParser(); ap.add_argument("--dump"); a = ap.parse_args()
+    if a.dump:
+        lines, used = build(a.dump, "", 0)
+        print("HIT:", [(e["game"], e["name"], e["kind"]) for e in used])
+        for i, l in enumerate(lines, 1): print(i, l)
     else:
         App().run()
