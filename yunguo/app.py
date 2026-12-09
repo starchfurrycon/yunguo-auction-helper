@@ -6,8 +6,8 @@
 import re, sys, json, time, random, queue, ctypes, argparse
 from ctypes import wintypes
 
-APP, VER = "云果拍卖助手", "5.1.0"
-DATA = __DATA__
+APP, VER = "云果拍卖助手", "7.0.0"
+DATA = json.loads(__DATA__)
 ENTRIES = DATA["entries"]
 KUANG = DATA["kuang"]
 BAN = DATA["ban"]
@@ -151,30 +151,18 @@ SWAP = {
     "麻辣火锅店": ("麻辣火锅店", "{物品}"),
     "火锅街": ("火锅店", "{物品}"),
     "椅子能坐": ("椅子", "{物品}"),
-    "一粒麦子": ("麦子", "{物品}"),
-    "黑卡": ("黑卡", "{物品}"),
     "蟑螂": ("蟑螂", "{物品}"),
     "痒痒鼠": ("痒痒鼠", "{物品}"),
-    "酸酸乳": ("酸酸乳", "{物品}"),
     "官帽椅": ("官帽椅", "{物品}"),
-    "蘑菇": ("金针菇", "{物品}"),
     "娜洛": ("咖啡", "{物品}"),
-    "厕纸": ("厕纸", "{物品}"),
-    "长夏": ("长夏", "{物品}"),
-    "服务器": ("服务器", "{物品}"),
-    "水晶": ("水晶", "{物品}"),
-    "补偿": ("补偿", "{物品}"),
-    "停运": ("游戏", "{物品}"),
-    "停止运营": ("游戏", "{物品}"),
-    "月亮": ("月亮", "{物品}"),
-    "石头": ("石头", "{物品}"),
+    "黑卡": ("黑卡", "{物品}"),
 }
 
-def apply_swap(text, name, item, unit):
+def apply_swap(text, name, item):
+    """把该条圣经约定的名词换成物品名（一条最多换一处）"""
     for key, (old, slot) in SWAP.items():
         if key in (name or "") and old in text:
-            rep = slot.replace("{物品}", item).replace("{量}", unit)
-            return text.replace(old, rep)
+            return text.replace(old, slot.replace("{物品}", item))
     return text
 
 # ---------------- 排序与播放 ----------------
@@ -233,8 +221,8 @@ def rank(item, topic):
     scored.sort(key=lambda x: (-x[0], -x[1], -x[2]))
     return scored
 
-def lines_of(entry, item, unit):
-    text = apply_swap(entry.get("text", ""), entry.get("name", ""), item, unit)
+def lines_of(entry, item):
+    text = apply_swap(entry.get("text", ""), entry.get("name", ""), item)
     out = []
     for chunk in text.split("\n"):
         for piece in split_len(chunk):
@@ -249,23 +237,23 @@ def lines_of(entry, item, unit):
     return out
 
 class Player:
+    """播放器：一条圣经按原文逐句发，发完自动换下一条；一轮发完后重洗继续，直到用户点停"""
+
     def __init__(self):
         self.order = []
-        self.ei = 0
+        self.ei = -1
         self.lines = []
         self.li = 0
         self.count = 0
         self.item = ""
-        self.unit = "个"
+        self.seen = set()
 
     def load(self, item, topic):
         self.item = clean_item(item)
-        self.unit = unit_of(self.item)
         scored = rank(item, topic)
-        good = [e for s, k, h, e in scored if is_pool(e)]
+        pool = [e for s, k, h, e in scored if is_pool(e)]
         head = [e for s, k, h, e in scored if s > 0 and is_pool(e)]
-        rest = [e for e in good if e not in head]
-        # 保证物品名能尽早出现：前 4 条里插一条带槽的
+        rest = [e for e in pool if e not in head]
         if not any(has_slot(e, self.item) for e in head[:4]):
             for i, e in enumerate(rest):
                 if has_slot(e, self.item):
@@ -274,36 +262,34 @@ class Player:
                     break
         random.shuffle(rest)
         self.order = head + rest
-        self.ei = 0
-        self.lines = []
-        self.li = 0
-        self.count = 0
-        self.seen = set()
+        self.ei, self.lines, self.li = -1, [], 0
+        self.count, self.seen = 0, set()
 
     @staticmethod
     def _norm(s):
         return re.sub(r"[^\w]", "", s)
 
-    def _load_entry(self):
-        while self.ei < len(self.order):
+    def _next_entry(self):
+        if not self.order:
+            return None
+        for _ in range(len(self.order)):
+            self.ei += 1
+            if self.ei >= len(self.order):
+                self.ei = 0
+                random.shuffle(self.order)
             e = self.order[self.ei]
-            raw = lines_of(e, self.item, self.unit)
-            if len(raw) < 2:          # 单句碎片容易被别的全文覆盖，跳过
-                self.ei += 1
+            raw = lines_of(e, self.item)
+            if not raw:
                 continue
             ls = [x for x in raw if self._norm(x) not in self.seen]
             if ls:
                 self.lines, self.li = ls, 0
                 return e
-            self.ei += 1
         return None
 
     def next_line(self):
-        if not self.order:
-            return None, None
         if self.li >= len(self.lines):
-            self.ei += 1
-            e = self._load_entry()
+            e = self._next_entry()
             if not e:
                 return None, None
         else:

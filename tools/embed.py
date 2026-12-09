@@ -12,8 +12,8 @@ ban = ["原批", "米桑", "米孝子", "米卫兵", "鸡场", "混厕", "有男
 data = {"entries": entries, "kuang": kuang, "ban": ban}
 src = io.open(os.path.join(root, "yunguo", "app.py"), encoding="utf-8").read()
 lit = json.dumps(data, ensure_ascii=False)
-assert "DATA = __DATA__" in src
-out = src.replace("DATA = __DATA__", "DATA = json.loads(r'''" + lit + "''')")
+assert "__DATA__" in src
+out = src.replace("__DATA__", "r'''" + lit + "'''")
 try:
     from PIL import Image
     im = Image.open(os.path.join(root, "assets", "avatar.png")).convert("RGBA")
