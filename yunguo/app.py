@@ -6,7 +6,7 @@
 import re, sys, json, time, random, queue, ctypes, argparse
 from ctypes import wintypes
 
-APP, VER = "云果拍卖助手", "4.0.0"
+APP, VER = "云果拍卖助手", "5.1.0"
 DATA = __DATA__
 ENTRIES = DATA["entries"]
 KUANG = DATA["kuang"]
