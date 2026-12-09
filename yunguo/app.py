@@ -220,8 +220,6 @@ class App:
         self.cur = ""
         self.running = False
         self.events = queue.Queue()
-        self.auto = tb.BooleanVar(value=True)
-        self.join = tb.BooleanVar(value=False)
         self._prev_v = False
         self._build()
         self._pump()
@@ -240,14 +238,10 @@ class App:
         e2.bind("<Return>", lambda _e: self.start())
 
         bar = tb.Frame(root, padding=(18, 12, 18, 0)); bar.pack(fill="x")
-        tb.Button(bar, text="开始", bootstyle="primary", width=8,
+        tb.Button(bar, text="开始", bootstyle="primary", width=10,
                   command=self.start).pack(side="left")
-        tb.Button(bar, text="下一句", bootstyle="secondary-outline", width=8,
-                  command=self.next).pack(side="left", padx=8)
-        tb.Button(bar, text="停", bootstyle="danger-link", width=4,
-                  command=self.stop).pack(side="left")
-        tb.Checkbutton(bar, text="自动换句", variable=self.auto,
-                       bootstyle="round-toggle").pack(side="right")
+        tb.Button(bar, text="停", bootstyle="danger-outline", width=6,
+                  command=self.stop).pack(side="left", padx=8)
 
         card = tb.Frame(root, padding=(18, 12, 18, 0)); card.pack(fill="both", expand=True)
         self.card = tb.Text(card, height=6, wrap="char", relief="flat", borderwidth=0,
@@ -259,10 +253,6 @@ class App:
         self.v_pos = tb.StringVar(value="未开始")
         tb.Label(foot, textvariable=self.v_pos, bootstyle="secondary",
                  font=("Microsoft YaHei UI", 9)).pack(side="left")
-        tb.Button(foot, text="复制", bootstyle="link", width=4,
-                  command=self.copy).pack(side="right")
-        tb.Checkbutton(foot, text="拼两句", variable=self.join,
-                       bootstyle="round-toggle").pack(side="right", padx=(0, 12))
 
         self.v_src = tb.StringVar(value="")
         self.v_tip = tb.StringVar(value="填物品与话题，点开始")
@@ -297,7 +287,7 @@ class App:
         self._safe(self._next)
 
     def _next(self):
-        line, rec = make_one(self.v_item.get(), self.v_topic.get(), self.join.get())
+        line, rec = make_one(self.v_item.get(), self.v_topic.get(), False)
         if not line:
             self.v_tip.set("没货了，换个物品试试")
             return
@@ -321,17 +311,12 @@ class App:
                 rec.get("game", ""), "／" if rec.get("game") and rec.get("src") else "",
                 rec.get("src", "")) or "出处：圣经原文")
 
-    def copy(self):
-        if self.cur:
-            set_clip(self.cur)
-            self.v_tip.set("已复制")
-
     # ---------- 粘贴检测 ----------
     def _pump(self):
         try:
             down = bool(user32.GetAsyncKeyState(VK_V) & 0x8000) or bool(user32.GetAsyncKeyState(VK_INSERT) & 0x8000)
             ctrl = bool(user32.GetAsyncKeyState(VK_CONTROL) & 0x8000) or bool(user32.GetAsyncKeyState(VK_MENU) & 0x8000)
-            if down and not self._prev_v and ctrl and self.auto.get() and self.running:
+            if down and not self._prev_v and ctrl and self.running:
                 self.events.put("paste")
             self._prev_v = down
         except Exception:

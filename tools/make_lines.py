@@ -3,6 +3,12 @@
 import json, os, re, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from templates import ITEM, TOPIC, LITERAL
+try:
+    from templates_ext import ITEM as ITEM2, TOPIC as TOPIC2
+    ITEM = ITEM + ITEM2
+    TOPIC = TOPIC + TOPIC2
+except Exception as _e:
+    print("ext skip:", _e)
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BIBLE = os.path.join(ROOT, "yunguo", "bible.json")
