@@ -8,3 +8,9 @@ mock.png
 .env
 .DS_Store
 yunguo/app_build.py
+repro*.py
+hooktest*.py
+dbg.py
+release_notes.md
+inbox/
+iconchk.py
