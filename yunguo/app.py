@@ -76,6 +76,25 @@ def set_clip(text):
 
 # ---------------- 语料处理 ----------------
 MEASURE = "个只把条张本块根袋瓶碗盏颗枚件双匹口朵粒片串盒箱包台部辆架支面罐"
+
+# 单句字数上限：游戏输入框普遍很短，超过会被截断或发不出去
+MAX_CHARS = 40
+
+# 其它游戏/厂商名 -> 场内代称（避免审核与引战）
+GAME_MASK = {
+    "崩坏3": "那家的老游戏", "崩坏三": "那家的老游戏", "崩坏：星穹铁道": "那家的太空那款",
+    "星穹铁道": "那家的太空那款", "绝区零": "那家的动作那款", "原神": "那款开放世界",
+    "未定事件簿": "那家的乙女", "明日方舟": "那家的塔防", "少女前线2：追放": "那家的枪娘续作",
+    "少女前线": "那家的枪娘", "碧蓝航线": "那家的舰娘", "蔚蓝档案": "那家的学园",
+    "公主连结": "那家的公会", "阴阳师": "那家的和风", "鸣潮": "隔壁那款",
+    "战双帕弥什": "隔壁那款动作", "尘白禁区": "那家火锅店", "归龙潮": "要跑的那家",
+    "幻塔": "那家的废土", "深空之眼": "那家的星海", "重返未来1999": "那家的雨",
+    "无期迷途": "那家的局子", "白荆回廊": "那家的走廊", "千年之旅": "那家的千年",
+    "双生视界": "那家的咖啡", "白夜极光": "那家的光", "王者荣耀": "那家的MOBA",
+    "库洛游戏": "隔壁厂商", "鹰角网络": "那家做塔防的", "叠纸": "那家做乙女的",
+}
+# 联系方式类（游戏内会直接禁言）
+CONTACT = re.compile(r"(个?[qQ]{2}|威信|微信|vx|VX|v信|企鹅|群号|加群|私聊|代肝|代练)")
 def clean_item(s):
     s = (s or "").strip()
     s = re.sub(r"^[一两二三四五六七八九十几0-9]+\s*[" + MEASURE + r"]\s*的?", "", s)
@@ -89,7 +108,8 @@ UNIT_MAP = [("辣椒","袋"),("椒","袋"),("种子","粒"),("麦","把"),("花"
             ("立牌","个"),("徽章","枚"),("药","份"),("布","匹"),("衣","件"),("鞋","双"),
             ("锅","口"),("灯","盏"),("星","颗"),("糖","颗"),("果","颗"),("肉","块"),
             ("饼","张"),("面","把"),("米","袋"),("茶","罐"),("笔","支"),("扇","把"),
-            ("干货","袋"),("家具","件")]
+            ("干货","袋"),("家具","件"),("龙虾","只"),("虾","只"),("蟹","只"),("贝","只"),
+            ("瓜","个"),("菠萝","个")]
 def unit_of(item):
     for k, u in UNIT_MAP:
         if k in item: return u
@@ -100,24 +120,76 @@ def sanitize(s):
         s = s.replace(bad, "那家")
     for k, v in KUANG.items():
         s = s.replace(k, v)
+    for k, v in GAME_MASK.items():
+        s = s.replace(k, v)
+    if CONTACT.search(s):
+        s = CONTACT.sub("那事", s)
     return s
+
+def split_len(s, limit=MAX_CHARS):
+    """把超长句按标点切成多句，保证每句不超过 limit"""
+    s = s.strip()
+    if len(s) <= limit:
+        return [s] if s else []
+    parts, cur = [], ""
+    for seg in re.split(r"(?<=[，、,；;：:])", s):
+        if len(cur) + len(seg) <= limit:
+            cur += seg
+        else:
+            if cur:
+                parts.append(cur)
+            cur = seg
+    if cur:
+        parts.append(cur)
+    out = []
+    for seg in parts:
+        while len(seg) > limit:
+            out.append(seg[:limit])
+            seg = seg[limit:]
+        if seg.strip():
+            out.append(seg.strip().rstrip("，、；：,;:"))
+    return [x for x in out if x.strip()]
 
 SPLIT = re.compile(r"(?<=[。！？；!?;])")
 def to_lines(text):
     out = []
     for chunk in (text or "").split("\n"):
         for s in SPLIT.split(chunk):
-            s = sanitize(s.strip())
-            if len(s) >= 5:
-                out.append(s)
+            for piece in split_len(sanitize(s.strip())):
+                if len(piece) >= 4:
+                    out.append(piece)
+    return out
+
+# 词义扩展：物品/话题不在 tags 里时，用联想词兜底
+SYN_GROUPS = [
+    (("龙虾", "虾", "蟹", "贝", "海鲜", "鱼", "蛤", "螺"), ["海鲜", "鱼", "火锅", "辣", "吃"]),
+    (("菠萝", "苹果", "桃", "梨", "果", "瓜", "莓", "橘"), ["果", "桃", "水果", "甜"]),
+    (("惊心动魄", "刺激", "紧张", "心跳", "恐怖", "吓人", "惊悚"), ["悬疑", "智斗", "汗", "恐怖", "心跳"]),
+    (("剑", "刀", "枪", "弓", "斧"), ["刀", "武器", "战斗"]),
+    (("花", "草", "树", "叶"), ["花", "种子", "种"]),
+    (("雨", "雪", "风", "云"), ["雨", "天气", "夜"]),
+    (("钱", "币", "金", "宝"), ["钱", "宝", "补偿"]),
+    (("船", "车", "票", "箱"), ["跑", "离开", "旅行"]),
+    (("书", "信", "纸", "笔"), ["书", "信", "诗"]),
+    (("灯", "火", "光", "星"), ["光", "星", "夜"]),
+    (("狗", "猫", "鸟", "虫"), ["虫", "小动物", "伙伴"]),
+]
+
+def hints(text):
+    out = []
+    for trig, words in SYN_GROUPS:
+        if any(w in text for w in trig):
+            out.extend(words)
     return out
 
 def score(e, item, topic):
     s = 0
+    hay = (item or "") + (topic or "")
+    hint = hints(hay)
     for tag in e.get("tags", []):
         if tag and tag in (item or ""): s += 8
         if tag and tag in (topic or ""): s += 5
-    hay = (item or "") + (topic or "")
+        if tag and tag not in hay and tag in hint: s += 4
     if e.get("name") and e["name"] in hay: s += 12
     if e.get("game") and len(e["game"]) >= 2 and e["game"] in hay: s += 15
     if e.get("game") == "通用": s -= 3
@@ -295,7 +367,7 @@ class App:
         self.card.delete("1.0", "end")
         self.card.insert("end", cur)
         self.card.configure(state="disabled")
-        self.v_pos.set("第 %d / %d 句" % (max(1, self.idx), len(self.lines)))
+        self.v_pos.set("第 %d / %d 句 · %d 字" % (max(1, self.idx), len(self.lines), len(cur)))
 
     def next(self):
         if not self.lines: return
