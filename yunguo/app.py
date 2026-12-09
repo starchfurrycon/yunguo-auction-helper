@@ -1,14 +1,14 @@
 # -*- coding: utf-8 -*-
-"""云果拍卖助手 — 星布谷地「梗力收购」圣经句库
-物品 + 话题 -> 从带空圣经短句里随机取一句、把词填进去 -> 进剪贴板 -> 粘贴后自动换下一句，可无限生成直到点停。
+"""云果拍卖助手 — 星布谷地「梗力收购」圣经连发
+话题只用来挑圣经；一条圣经按原文逐句发完，自动接下一条；句中只把名词换成物品名。
 不截图、不识别、不联网、不写盘。
 """
 import re, sys, json, time, random, queue, ctypes, argparse
 from ctypes import wintypes
 
-APP, VER = "云果拍卖助手", "3.0.0"
+APP, VER = "云果拍卖助手", "4.0.0"
 DATA = __DATA__
-LINES = DATA["lines"]
+ENTRIES = DATA["entries"]
 KUANG = DATA["kuang"]
 BAN = DATA["ban"]
 
@@ -46,7 +46,7 @@ def get_clip():
     finally:
         user32.CloseClipboard()
 
-def _set_clip_once(text):
+def _set_once(text):
     for _ in range(8):
         if user32.OpenClipboard(None):
             break
@@ -67,13 +67,13 @@ def _set_clip_once(text):
 
 def set_clip(text):
     for _ in range(3):
-        _set_clip_once(text)
+        _set_once(text)
         time.sleep(0.02)
         if get_clip() == text:
             return True
     return False
 
-# ---------------- 语料处理 ----------------
+# ---------------- 文本处理 ----------------
 MAX_CHARS = 40
 MEASURE = "个只把条张本块根袋瓶碗盏颗枚件双匹口朵粒片串盒箱包台部辆架支面罐"
 
@@ -137,63 +137,184 @@ def split_len(s, limit=MAX_CHARS):
             cur = seg
     if cur:
         parts.append(cur)
-    return [x.strip().rstrip("，、；：,;:") for x in parts if x.strip()]
+    out = []
+    for seg in parts:
+        while len(seg) > limit:
+            out.append(seg[:limit])
+            seg = seg[limit:]
+        if seg.strip():
+            out.append(seg.strip().rstrip("，、；：,;:"))
+    return [x for x in out if 4 <= len(x)]
 
-# ---------------- 句库随机袋 ----------------
-ITEM_TPL = [x for x in LINES if x.get("slot") == "物品"]
-TOPIC_TPL = [x for x in LINES if x.get("slot") == "话题"]
-FREE_TPL = [x for x in LINES if not x.get("slot")]
+# 名词替换表：只在读得顺的地方把名词换成物品（每条圣经最多一处）
+SWAP = {
+    "麻辣火锅店": ("麻辣火锅店", "{物品}"),
+    "火锅街": ("火锅店", "{物品}"),
+    "椅子能坐": ("椅子", "{物品}"),
+    "一粒麦子": ("麦子", "{物品}"),
+    "黑卡": ("黑卡", "{物品}"),
+    "蟑螂": ("蟑螂", "{物品}"),
+    "痒痒鼠": ("痒痒鼠", "{物品}"),
+    "酸酸乳": ("酸酸乳", "{物品}"),
+    "官帽椅": ("官帽椅", "{物品}"),
+    "蘑菇": ("金针菇", "{物品}"),
+    "娜洛": ("咖啡", "{物品}"),
+    "厕纸": ("厕纸", "{物品}"),
+    "长夏": ("长夏", "{物品}"),
+    "服务器": ("服务器", "{物品}"),
+    "水晶": ("水晶", "{物品}"),
+    "补偿": ("补偿", "{物品}"),
+    "停运": ("游戏", "{物品}"),
+    "停止运营": ("游戏", "{物品}"),
+    "月亮": ("月亮", "{物品}"),
+    "石头": ("石头", "{物品}"),
+}
 
-class Bag:
-    def __init__(self, items):
-        self.items = items
-        self.pool = []
-    def draw(self):
-        if not self.items:
-            return None
-        if not self.pool:
-            self.pool = self.items[:]
-            random.shuffle(self.pool)
-        return self.pool.pop()
+def apply_swap(text, name, item, unit):
+    for key, (old, slot) in SWAP.items():
+        if key in (name or "") and old in text:
+            rep = slot.replace("{物品}", item).replace("{量}", unit)
+            return text.replace(old, rep)
+    return text
 
-BAG_ITEM, BAG_TOPIC, BAG_FREE = Bag(ITEM_TPL), Bag(TOPIC_TPL), Bag(FREE_TPL)
+# ---------------- 排序与播放 ----------------
+# 话题联想：把玩家的口语话题翻成可能命中的标签词
+HINTS = [
+    (("惊心动魄", "刺激", "紧张", "心跳", "恐怖", "惊悚", "吓人"), ["悬疑", "智斗", "心跳", "恐怖", "汗"]),
+    (("辣", "香", "火锅", "麻"), ["火锅", "辣", "麻", "香"]),
+    (("甜", "果", "菠萝", "苹果", "桃"), ["果", "桃", "水果", "甜"]),
+    (("跑", "离开", "跑路", "停运", "关服"), ["跑路", "停运", "停服", "离开"]),
+    (("钱", "贵", "便宜", "氪"), ["钱", "补偿", "648", "黑卡"]),
+    (("旧", "老", "破烂"), ["旧", "老", "破"]),
+    (("稀有", "少见", "独一"), ["稀有", "概率", "保底"]),
+]
 
-def draw_line(item, topic, unit, want_topic=None):
-    """抽一条模板并填词；返回 (文本, 记录)"""
-    use_topic = (want_topic if want_topic is not None
-                 else (bool(topic) and random.random() < 0.38))
-    if use_topic and topic:
-        r = BAG_TOPIC.draw()
-        if r:
-            t = r["t"].replace("{话题}", topic)
-            t = sanitize(t)
-            if 4 <= len(t) <= MAX_CHARS:
-                return t, r
-    r = BAG_ITEM.draw()
-    if r:
-        t = r["t"].replace("{物品}", item).replace("{量}", unit)
-        t = sanitize(t)
-        if 4 <= len(t) <= MAX_CHARS:
-            return t, r
-    r = BAG_FREE.draw()
-    if r:
-        t = sanitize(r["t"])
-        if 4 <= len(t) <= MAX_CHARS:
-            return t, r
-    return "", {}
+def topic_hints(topic):
+    out = []
+    for trig, words in HINTS:
+        if any(w in topic for w in trig):
+            out.extend(words)
+    return out
 
-def make_one(item_raw, topic_raw, join=False):
-    item = clean_item(item_raw)
-    topic = (topic_raw or "").strip()
-    unit = unit_of(item)
-    line, rec = draw_line(item, topic, unit)
-    if not line:
-        return "", {}
-    if join:
-        line2, rec2 = draw_line(item, topic, unit, want_topic=False)
-        if line2 and len(line) + 1 + len(line2) <= MAX_CHARS:
-            line = line + "，" + line2
-    return line, rec
+def has_slot(e, item):
+    """这条圣经里是否有名词能被物品名替换"""
+    for key, (old, _slot) in SWAP.items():
+        if key in (e.get("name") or "") and old in e.get("text", ""):
+            return True
+    return False
+
+KIND_W = {"社区圣经": 3, "黑稿金句": 2, "游戏内典籍": 1, "典籍": 1,
+          "官方文案": 0, "事实": 0, "黑称": 0}
+EXCLUDE = ("时间表", "退款", "名单", "补偿方案", "FAQ", "常见问题",
+           "公告", "招募", "更新", "维护", "通知", "说明", "指引")
+GOOD_KIND = {"社区圣经", "黑稿金句", "游戏内典籍", "典籍", "黑称"}
+KEEP_NAME = ("火锅", "跑路", "致所有指挥官", "策划小A", "一万黑卡", "0.98", "蟑螂", "麦子")
+
+def is_pool(e):
+    name = e.get("name") or ""
+    return e.get("kind") in GOOD_KIND or any(k in name for k in KEEP_NAME)
+
+def rank(item, topic):
+    item = clean_item(item)
+    topic = (topic or "").strip()
+    hint = topic_hints(topic)
+    scored = []
+    for e in ENTRIES:
+        if any(x in (e.get("name") or "") for x in EXCLUDE):
+            continue
+        s = 0
+        for t in e.get("tags", []):
+            if t and t in topic: s += 6
+            elif t and t in hint: s += 4
+            if t and t in item: s += 2
+        if e.get("name") and e["name"] in (item + topic): s += 8
+        if e.get("game") and e["game"] in (item + topic): s += 10
+        scored.append((s, KIND_W.get(e.get("kind", ""), 0), 1 if has_slot(e, item) else 0, e))
+    scored.sort(key=lambda x: (-x[0], -x[1], -x[2]))
+    return scored
+
+def lines_of(entry, item, unit):
+    text = apply_swap(entry.get("text", ""), entry.get("name", ""), item, unit)
+    out = []
+    for chunk in text.split("\n"):
+        for piece in split_len(chunk):
+            piece = sanitize(piece.strip())
+            if not (4 <= len(piece) <= MAX_CHARS):
+                continue
+            if re.search(r"^\d{4}年|^\d{1,2}月\d{1,2}日|周[一二三四五六日]|星期|^【|^\d+\.", piece):
+                continue
+            if sum(c.isdigit() for c in piece) > len(piece) * 0.4:
+                continue
+            out.append(piece)
+    return out
+
+class Player:
+    def __init__(self):
+        self.order = []
+        self.ei = 0
+        self.lines = []
+        self.li = 0
+        self.count = 0
+        self.item = ""
+        self.unit = "个"
+
+    def load(self, item, topic):
+        self.item = clean_item(item)
+        self.unit = unit_of(self.item)
+        scored = rank(item, topic)
+        good = [e for s, k, h, e in scored if is_pool(e)]
+        head = [e for s, k, h, e in scored if s > 0 and is_pool(e)]
+        rest = [e for e in good if e not in head]
+        # 保证物品名能尽早出现：前 4 条里插一条带槽的
+        if not any(has_slot(e, self.item) for e in head[:4]):
+            for i, e in enumerate(rest):
+                if has_slot(e, self.item):
+                    head.insert(min(2, len(head)), e)
+                    rest.pop(i)
+                    break
+        random.shuffle(rest)
+        self.order = head + rest
+        self.ei = 0
+        self.lines = []
+        self.li = 0
+        self.count = 0
+        self.seen = set()
+
+    @staticmethod
+    def _norm(s):
+        return re.sub(r"[^\w]", "", s)
+
+    def _load_entry(self):
+        while self.ei < len(self.order):
+            e = self.order[self.ei]
+            raw = lines_of(e, self.item, self.unit)
+            if len(raw) < 2:          # 单句碎片容易被别的全文覆盖，跳过
+                self.ei += 1
+                continue
+            ls = [x for x in raw if self._norm(x) not in self.seen]
+            if ls:
+                self.lines, self.li = ls, 0
+                return e
+            self.ei += 1
+        return None
+
+    def next_line(self):
+        if not self.order:
+            return None, None
+        if self.li >= len(self.lines):
+            self.ei += 1
+            e = self._load_entry()
+            if not e:
+                return None, None
+        else:
+            e = self.order[self.ei]
+        if self.li >= len(self.lines):
+            return None, None
+        line = self.lines[self.li]
+        self.seen.add(self._norm(line))
+        self.li += 1
+        self.count += 1
+        return line, e
 
 # ---------------- 界面 ----------------
 import ttkbootstrap as tb
@@ -216,7 +337,7 @@ class App:
         except Exception:
             pass
         self.app.attributes("-topmost", True)
-        self.count = 0
+        self.player = Player()
         self.cur = ""
         self.running = False
         self.events = queue.Queue()
@@ -262,7 +383,6 @@ class App:
         tb.Label(bottom, textvariable=self.v_tip, bootstyle="secondary",
                  font=("Microsoft YaHei UI", 9), anchor="w").pack(fill="x", pady=(2, 0))
 
-    # ---------- 行为 ----------
     def _safe(self, fn):
         try:
             fn()
@@ -275,43 +395,42 @@ class App:
         self._safe(self._start)
 
     def _start(self):
+        self.player.load(self.v_item.get(), self.v_topic.get())
         self.running = True
-        self.count = 0
-        self.next()
+        self.cur = ""
+        self.advance()
 
     def stop(self):
         self.running = False
-        self.v_tip.set("已停止 · 共发 %d 句" % self.count)
+        self.v_tip.set("已停止 · 共发 %d 句" % self.player.count)
 
-    def next(self):
-        self._safe(self._next)
+    def advance(self):
+        self._safe(self._advance)
 
-    def _next(self):
-        line, rec = make_one(self.v_item.get(), self.v_topic.get(), False)
+    def _advance(self):
+        line, e = self.player.next_line()
         if not line:
             self.v_tip.set("没货了，换个物品试试")
+            self.running = False
             return
         self.cur = line
         set_clip(line)
-        self.count += 1
+        self._render(e)
+        self.v_tip.set("第 %d 句已复制 · 回游戏 Ctrl+V" % self.player.count)
         self.running = True
-        self._render(rec)
-        self.v_tip.set("第 %d 句已复制 · 回游戏 Ctrl+V" % self.count)
         if self.app.state() == "normal":
             self.app.after(700, self.app.withdraw)
 
-    def _render(self, rec=None):
+    def _render(self, e):
         self.card.configure(state="normal")
         self.card.delete("1.0", "end")
         self.card.insert("end", self.cur)
         self.card.configure(state="disabled")
-        self.v_pos.set("第 %d 句 · %d 字" % (self.count, len(self.cur)))
-        if rec:
-            self.v_src.set("出处：%s%s%s" % (
-                rec.get("game", ""), "／" if rec.get("game") and rec.get("src") else "",
-                rec.get("src", "")) or "出处：圣经原文")
+        self.v_pos.set("第 %d 句 · %d 字 · 本段 %d/%d" % (
+            self.player.count, len(self.cur), self.player.li, len(self.player.lines)))
+        if e:
+            self.v_src.set("《%s》%s" % (e.get("name", ""), e.get("game", "")))
 
-    # ---------- 粘贴检测 ----------
     def _pump(self):
         try:
             down = bool(user32.GetAsyncKeyState(VK_V) & 0x8000) or bool(user32.GetAsyncKeyState(VK_INSERT) & 0x8000)
@@ -325,7 +444,7 @@ class App:
             while True:
                 ev = self.events.get_nowait()
                 if ev == "paste":
-                    self.app.after(150, self._next)
+                    self.app.after(150, self._advance)
         except queue.Empty:
             pass
         self.app.after(45, self._pump)
@@ -333,31 +452,28 @@ class App:
     def run(self):
         self.app.mainloop()
 
-def selftest(item, topic, n=10):
+def dump(item, topic, n=14):
+    p = Player()
+    p.load(item, topic)
     for i in range(n):
-        line, rec = make_one(item, topic, False)
-        flag = "OK " if len(line) <= MAX_CHARS else "OVER"
-        print("%2d %s %-3d %s" % (i + 1, flag, len(line), line))
+        line, e = p.next_line()
+        if not line:
+            break
+        print("%2d %-3d %-22s %s" % (i + 1, len(line), (e.get("name", "")[:20]), line))
     return 0
 
 def uitest(item, topic):
     app = App()
-    app.v_item.set(item)
-    app.v_topic.set(topic)
+    app.v_item.set(item); app.v_topic.set(topic)
     res = {"ok": False}
     def p1():
-        app.start()
-        res["l1"] = get_clip()
-        res["c1"] = app.cur
+        app.start(); res["l1"] = get_clip(); res["c1"] = app.cur
     def p2():
-        app.next()
-        res["l2"] = get_clip()
-        res["c2"] = app.cur
+        app.advance(); res["l2"] = get_clip(); res["c2"] = app.cur
         ok = (res["l1"] == res["c1"] and res["l2"] == res["c2"]
               and res["l1"] != res["l2"] and len(res["l1"]) <= MAX_CHARS)
         print("L1 ok:", res["l1"] == res["c1"], "| L2 ok:", res["l2"] == res["c2"])
-        print("L1:", res["l1"])
-        print("L2:", res["l2"])
+        print("L1:", res["l1"]); print("L2:", res["l2"])
         print("UITEST:", "PASS" if ok else "FAIL")
         res["ok"] = ok
         app.app.destroy()
@@ -368,13 +484,11 @@ def uitest(item, topic):
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
-    ap.add_argument("--dump", nargs="?")
-    ap.add_argument("--topic", default="")
-    ap.add_argument("--n", type=int, default=10)
-    ap.add_argument("--uitest", nargs="?")
+    ap.add_argument("--dump", nargs="?"); ap.add_argument("--topic", default="")
+    ap.add_argument("--n", type=int, default=14); ap.add_argument("--uitest", nargs="?")
     a = ap.parse_args()
     if a.uitest is not None:
         sys.exit(uitest(a.uitest, a.topic))
     if a.dump is not None:
-        sys.exit(selftest(a.dump, a.topic, a.n))
+        sys.exit(dump(a.dump, a.topic, a.n))
     App().run()
