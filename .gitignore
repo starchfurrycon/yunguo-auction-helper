@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+build/
+dist/
+*.spec
+mock.png
+*.log
+.env
+.DS_Store
+yunguo/app_build.py
