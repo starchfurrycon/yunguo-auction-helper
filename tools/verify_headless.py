@@ -22,10 +22,13 @@ def render(url, wait_ms=20000, profile=None):
     tmp = tempfile.mkdtemp(prefix="ygv_")
     out = os.path.join(tmp, "dom.html")
     prof = profile or os.path.join(tmp, "prof")
+    ua = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+          "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
     cmd = ("& '{exe}' --headless=new --disable-gpu --no-sandbox --user-data-dir={prof} "
+           "--user-agent='{ua}' "
            "--virtual-time-budget={wait} --dump-dom '{url}' 2>$null | "
            "Out-File -Encoding utf8 '{out}'").format(
-        exe=exe, prof=prof, wait=wait_ms, url=url, out=out)
+        exe=exe, prof=prof, ua=ua, wait=wait_ms, url=url, out=out)
     try:
         subprocess.run(["powershell", "-NoProfile", "-Command", cmd], timeout=180,
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)

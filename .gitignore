@@ -14,3 +14,9 @@ dbg.py
 release_notes.md
 inbox/
 iconchk.py
+profile/
+*.cookies
+cookies*.txt
+*.session
+Login Data
+user-data-dir/
