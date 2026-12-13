@@ -1,4 +1,4 @@
-"""云果拍卖助手 — preview local sketches, copy one line per paste."""
+"""云果拍卖助手 — preview long-form stories, copy one line per paste."""
 import argparse
 from pathlib import Path
 import sys
@@ -10,12 +10,12 @@ from yunguo.copybook import compose, units
 from yunguo.session import Deck, Session
 
 APP = "云果拍卖助手"
-VERSION = "8.0.0"
+VERSION = "9.0.0"
 BG, CARD, INK, MUTED = "#faf7f1", "#ffffff", "#352d2a", "#746861"
 ACCENT, DARK, TINT, EDGE = "#aa4320", "#893215", "#ffecdc", "#e7dcd1"
 TEAL = "#186955"
 FACE = "Microsoft YaHei UI"
-SAMPLES = (("辣椒", "孤独"), ("螃蟹", "令人安心"), ("菠萝", "流行"))
+SAMPLES = ("孤独的辣椒", "令人安心的螃蟹", "流行的菠萝")
 
 
 class App:
@@ -29,23 +29,23 @@ class App:
         root.bind("<Escape>", lambda _: self.stop())
         self.scale = root.winfo_fpixels("1i") / 96
         self.session = Session(root, self.render, clip)
-        self.item, self.topic = tk.StringVar(), tk.StringVar()
+        self.subject = tk.StringVar()
+        self.shown = None
         self.pin, self.minimize = tk.BooleanVar(), tk.BooleanVar()
         self.preview_job = None
         self.minimize_once = False
         self._styles()
         self._build()
-        self.render("填写物品，或选一个题面试试。")
-        for var in (self.item, self.topic):
-            var.trace_add("write", self._changed)
+        self.render("填写完整题面，或选一个示例试试。")
+        self.subject.trace_add("write", self._changed)
         root.report_callback_exception = self._error
         root.update_idletasks()
-        width, height = self.px(632), root.winfo_reqheight()
+        width, height = self.px(664), root.winfo_reqheight()
         x = max(0, (root.winfo_screenwidth() - width) // 2)
         y = max(0, (root.winfo_screenheight() - height - self.px(40)) // 2)
         root.geometry(f"{width}x{height}+{x}+{y}")
         root.minsize(width, height)
-        self.entries[0].focus_set()
+        self.entry.focus_set()
 
     def px(self, n):
         return round(self.scale * n)
@@ -56,6 +56,10 @@ class App:
         s.configure("TEntry", padding=p(8), font=(FACE, 11), foreground=INK,
                     lightcolor=CARD, darkcolor=CARD, bordercolor=EDGE, fieldbackground=CARD)
         s.map("TEntry", bordercolor=[("focus", ACCENT)], fieldbackground=[("disabled", BG)])
+        s.configure("TCombobox", padding=p(5), arrowsize=p(15), arrowcolor=ACCENT,
+                    bordercolor=EDGE, background=BG, darkcolor=BG, lightcolor=BG)
+        s.map("TCombobox", fieldbackground=[("readonly", BG)],
+              selectbackground=[("readonly", BG)], selectforeground=[("readonly", DARK)])
         s.configure("TCheckbutton", font=(FACE, 10), background=BG, foreground=MUTED,
                     focuscolor=EDGE, indicatorbackground=CARD, bordercolor=EDGE)
         s.map("TCheckbutton", background=[("active", BG)], foreground=[("selected", ACCENT)])
@@ -92,52 +96,51 @@ class App:
 
         form = tk.Frame(body, bg=BG)
         form.pack(fill="x", pady=(p(12), p(14)))
-        self.entries = []
-        for col, (name, var) in enumerate((("物品", self.item), ("话题（选填）", self.topic))):
-            form.columnconfigure(col, weight=1, uniform="form")
-            pad = (0, p(7)) if not col else (p(7), 0)
-            self._label(form, name, bold=True).grid(row=0, column=col, sticky="w", padx=pad)
-            entry = ttk.Entry(form, textvariable=var, font=(FACE, 11))
-            entry.grid(row=1, column=col, sticky="ew", padx=pad, pady=(p(5), 0))
-            entry.bind("<Return>", lambda _: self.start())
-            self.entries.append(entry)
+        self._label(form, "游戏题面", bold=True).pack(side="left", padx=(0, p(12)))
+        self.entry = ttk.Entry(form, textvariable=self.subject, font=(FACE, 11))
+        self.entry.pack(side="left", fill="x", expand=True)
+        self.entry.bind("<Return>", lambda _: self.start())
 
         card = tk.Frame(body, bg=CARD, highlightbackground=EDGE, highlightthickness=1,
                         padx=p(12), pady=p(10))
         card.pack(fill="both", expand=True)
         bar = tk.Frame(card, bg=CARD)
         bar.pack(fill="x", padx=p(4), pady=(0, p(6)))
-        self.caption = self._label(bar, "", 10, ACCENT, True)
-        self.caption.pack(side="left")
-        self.swap = ttk.Button(bar, text="换一段", style="Swap.TButton", width=6,
+        self.picker = ttk.Combobox(bar, state="disabled", font=(FACE, 10), width=25,
+                                   justify="left", takefocus=True)
+        self.picker.set("选择长篇")
+        self.picker.pack(side="left")
+        self.picker.bind("<<ComboboxSelected>>", self._choose)
+        self.swap = ttk.Button(bar, text="换一篇", style="Swap.TButton", width=6,
                                command=lambda: self.session.move(skip=True))
         self.swap.pack(side="right")
         self.counter = self._label(bar, "", 9, MUTED)
-        self.counter.pack(side="right", padx=p(12))
+        self.counter.pack(side="right", padx=p(9))
 
-        # Constant row heights keep the start/stop button stationary while playing.
-        self.stage = stage = tk.Frame(card, bg=CARD, height=p(220))
+        height = min(p(325), max(p(170), root.winfo_screenheight() - p(428)))
+        self.stage = stage = tk.Frame(card, bg=CARD, height=height)
         stage.pack(fill="both", expand=True)
         stage.pack_propagate(False)
-        self.rows = []
-        for i in range(4):
-            row = tk.Frame(stage, bg=CARD)
-            row.pack(fill="both", expand=True)
-            n = self._label(row, f"0{i + 1}", 10, MUTED, True)
-            n.pack(side="left", padx=p(12))
-            line = self._label(row, "", 11, wraplength=p(502), justify="left")
-            line.pack(side="left", fill="both", expand=True)
-            for widget in (row, n, line):
-                widget.bind("<Button-1>", lambda event, index=i: self.select(index))
-            self.rows.append((row, n, line))
+        self.reader = tk.Text(stage, wrap="char", font=(FACE, 11), relief="flat",
+                              state="disabled", bg=CARD, fg=INK, highlightthickness=0,
+                              spacing1=p(7), spacing2=p(2), spacing3=p(7), padx=p(6),
+                              exportselection=False, cursor="hand2", takefocus=False)
+        scroll = ttk.Scrollbar(stage, orient="vertical", command=self.reader.yview)
+        self.reader.configure(yscrollcommand=scroll.set)
+        scroll.pack(side="right", fill="y")
+        self.reader.pack(fill="both", expand=True, side="left")
+        self.reader.tag_configure("number", foreground=MUTED, font=(FACE, 9))
+        self.reader.tag_configure("line", background=TINT, foreground=DARK)
+        self.reader.tag_configure("indent", lmargin1=p(7), lmargin2=p(38))
+        self.reader.bind("<Button-1>", self._pick_line)
         self.empty = tk.Frame(stage, bg=CARD)
-        self._label(self.empty, "今天拍点什么？", 14, bold=True).pack(pady=(p(34), p(7)))
-        self._label(self.empty, "也可以把完整题面填进物品栏，试试下面三组。", 10, MUTED).pack()
+        self._label(self.empty, "今天拍点什么？", 14, bold=True).pack(pady=(max(p(10), height // 2 - p(74)), p(7)))
+        self._label(self.empty, "把整句填进题面栏，或试试下面三个例子。", 10, MUTED).pack()
         examples = tk.Frame(self.empty, bg=CARD)
         examples.pack(pady=p(22))
-        for item, topic in SAMPLES:
-            ttk.Button(examples, text=f"{topic}的{item}", style="Swap.TButton", width=-8,
-                       command=lambda i=item, t=topic: self.example(i, t)).pack(side="left", padx=p(5))
+        for sample in SAMPLES:
+            ttk.Button(examples, text=sample, style="Swap.TButton", width=-8,
+                       command=lambda s=sample: self.example(s)).pack(side="left", padx=p(5))
 
         self.hint = self._label(body, "", 10, MUTED, wraplength=p(582), justify="left")
         self.hint.pack(fill="x", pady=p(12))
@@ -162,10 +165,23 @@ class App:
             import traceback
             traceback.print_exception(kind, exc, tb)
 
-    def example(self, item, topic):
-        self.item.set(item)
-        self.topic.set(topic)
+    def example(self, sample):
+        self.subject.set(sample)
         self.preview()
+
+    def _choose(self, _):
+        deck = self.session.deck
+        index = self.picker.current()
+        if deck and not self.session.running and index >= 0:
+            deck.index, deck.row = index, 0
+            self.render("已切换故事。点击任意一句，可从那里开始。")
+
+    def _pick_line(self, event):
+        row = int(self.reader.index(f"@{event.x},{event.y}").split(".")[0]) - 1
+        deck = self.session.deck
+        if deck and 0 <= row < len(deck.story.lines):
+            self.select(row)
+        return "break"
 
     def _changed(self, *_):
         if self.preview_job is not None:
@@ -179,7 +195,7 @@ class App:
             self.root.after_cancel(self.preview_job)
             self.preview_job = None
         try:
-            self.session.deck = Deck(compose(self.item.get(), self.topic.get()))
+            self.session.deck = Deck(compose(self.subject.get()))
         except ValueError as ex:
             self.session.deck = None
             self.render(str(ex))
@@ -223,26 +239,41 @@ class App:
         self.main.configure(text="停止连发" if running else "开始连发",
                             style="Stop.TButton" if running else "Main.TButton",
                             state="normal" if running or (deck and not busy) else "disabled")
-        for entry in self.entries:
-            entry.configure(state="disabled" if running else "normal")
+        self.entry.configure(state="disabled" if running else "normal")
         for button in (self.swap, self.next_btn, self.single):
             button.configure(state="normal" if deck and not busy else "disabled")
+        self.picker.configure(state="readonly" if deck and not running and not busy else "disabled")
         if not deck:
             self.empty.place(x=0, y=0, relwidth=1, relheight=1)
             self.empty.lift()
-            self.caption.configure(text="整段预览")
+            self.picker.set("选择长篇")
             self.counter.configure(text="")
+            self.shown = None
             return
         self.empty.place_forget()
-        self.caption.configure(text=deck.story.title)
-        self.counter.configure(text=f"第 {deck.index + 1}/{len(deck.stories)} 段    {units(deck.line)}/40")
-        for i, (row, n, label) in enumerate(self.rows):
-            selected = i == deck.row
-            bg = TINT if selected else CARD
-            cursor = "" if running or busy else "hand2"
-            row.configure(bg=bg, cursor=cursor)
-            n.configure(bg=bg, cursor=cursor, fg=ACCENT if selected else MUTED)
-            label.configure(text=deck.story.lines[i], bg=bg, cursor=cursor, fg=DARK if selected else INK)
+        reader = self.reader
+        story = deck.story
+        if self.shown is not story:
+            self.picker.configure(values=[s.title for s in deck.stories])
+            self.picker.current(deck.index)
+            reader.configure(state="normal")
+            reader.delete("1.0", "end")
+            for i, text in enumerate(story.lines):
+                if i:
+                    reader.insert("end", "\n")
+                reader.insert("end", f"{i + 1:02}   ", "number")
+                reader.insert("end", text)
+            reader.tag_add("indent", "1.0", "end")
+            reader.configure(state="disabled")
+            reader.yview_moveto(0)
+            self.shown = story
+        n = deck.row + 1
+        total = sum(map(len, story.lines))
+        self.counter.configure(text=f"{total} 字   第 {n}/{len(story.lines)} 句   {units(deck.line)}/40")
+        reader.tag_remove("line", "1.0", "end")
+        reader.tag_add("line", f"{n}.0", f"{n}.end+1c")
+        reader.configure(cursor="arrow" if running or busy else "hand2")
+        reader.see(f"{n}.end")
         if running and not busy and self.minimize_once:
             self.minimize_once = False
             self.root.iconify()
@@ -254,15 +285,16 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--dump", metavar="ITEM")
     parser.add_argument("--topic", default="")
-    parser.add_argument("--n", type=int, default=12)
+    parser.add_argument("--n", type=int, help="number of lines (default: whole first story)")
     args = parser.parse_args()
     if args.dump is not None:
         try:
-            deck = Deck(compose(args.dump, args.topic, shuffle=False))
+            name = f"{args.topic.removesuffix('的')}的{args.dump}" if args.topic else args.dump
+            deck = Deck(compose(name))
         except ValueError as err:
             parser.error(str(err))
-        for _ in range(args.n):
-            print(deck.story.title, deck.line)
+        for _ in range(args.n if args.n is not None else len(deck.story.lines)):
+            print(deck.line)
             deck.next()
     else:
         App().root.mainloop()

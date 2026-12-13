@@ -20,3 +20,13 @@ cookies*.txt
 *.session
 Login Data
 user-data-dir/
+
+# Private machine settings and credentials
+.env.*
+*.local
+*.pem
+*.key
+secrets/
+credentials*.json
+config.local.*
+
