@@ -50,7 +50,7 @@ python -m yunguo.app --dump "回魂的咖啡"
 python -m unittest discover -s tests -v
 ```
 
-构建脚本先跑测试，再生成 `dist/yunguo-auction-helper-v10.0.0.exe`。
+构建脚本先跑测试，再生成 `dist/yunguo-auction-helper-v10.0.1.exe`。
 
 ```powershell
 python -m pip install pyinstaller==6.21.0
