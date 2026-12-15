@@ -10,12 +10,12 @@ from yunguo.copybook import compose, units
 from yunguo.session import Deck, Session
 
 APP = "云果拍卖助手"
-VERSION = "9.0.0"
+VERSION = "10.0.0"
 BG, CARD, INK, MUTED = "#faf7f1", "#ffffff", "#352d2a", "#746861"
 ACCENT, DARK, TINT, EDGE = "#aa4320", "#893215", "#ffecdc", "#e7dcd1"
 TEAL = "#186955"
 FACE = "Microsoft YaHei UI"
-SAMPLES = ("孤独的辣椒", "令人安心的螃蟹", "流行的菠萝")
+SAMPLES = ("孤独的辣椒", "回魂的咖啡", "一毫米的门")
 
 
 class App:
